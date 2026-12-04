@@ -112,13 +112,31 @@ BarWidget {
     }
   }
 
-  function resumeSession(conversationId, workspacePath) {
+  function pathFromUrl(url) {
+    var value = String(url || "")
+    if (value.indexOf("file://") === 0)
+      return decodeURIComponent(value.substring(7))
+    return value
+  }
+
+  readonly property string focusScriptPath: pathFromUrl(Qt.resolvedUrl("scripts/antigravity_focus_or_resume.py"))
+
+  function resumeSession(conversationId, workspacePath, title, pid) {
     if (!conversationId) return
-    var args = getTerminalArgs(["agy", "--conversation", conversationId], workspacePath)
+    var termArgs = getTerminalArgs(["agy", "--conversation", conversationId], workspacePath)
+    var cmd = ["python3", root.focusScriptPath, "--cid", conversationId]
+    if (title) cmd = cmd.concat(["--title", title])
+    if (pid) cmd = cmd.concat(["--pid", String(pid)])
+    cmd = cmd.concat(["--"]).concat(termArgs)
     try {
-      Quickshell.execDetached(["uwsm-app", "--"].concat(args))
+      Quickshell.execDetached(cmd)
     } catch (e) {
-      Quickshell.execDetached(args)
+      console.warn("resumeSession focus fallback", e)
+      try {
+        Quickshell.execDetached(["uwsm-app", "--"].concat(termArgs))
+      } catch (e2) {
+        Quickshell.execDetached(termArgs)
+      }
     }
     root.close()
   }
@@ -184,7 +202,7 @@ BarWidget {
 
     if (next.badgeMode !== undefined && next.badgeMode !== null) {
       var bm = String(next.badgeMode).toLowerCase().trim()
-      if (bm !== "active" && bm !== "prompts" && bm !== "off") bm = "active"
+      if (bm !== "active" && bm !== "prompts" && bm !== "quota" && bm !== "off") bm = "active"
       next.badgeMode = bm
       next.showBadge = bm !== "off"
     } else {
@@ -284,7 +302,7 @@ BarWidget {
     next[name] = value
     if (name === "badgeMode") {
       var bm = String(value).toLowerCase().trim()
-      if (bm !== "active" && bm !== "prompts" && bm !== "off") bm = "active"
+      if (bm !== "active" && bm !== "prompts" && bm !== "quota" && bm !== "off") bm = "active"
       next.badgeMode = bm
       next.showBadge = bm !== "off"
     } else if (name === "showBadge") {
@@ -329,7 +347,16 @@ BarWidget {
     if (!provider) return "Antigravity Usage"
     var count = provider.activeSessions ? provider.activeSessions.length : (provider.hasActiveSession ? 1 : 0)
     var status = provider.hasActiveSession ? " (" + count + " " + (count === 1 ? "session" : "sessions") + " " + provider.activeStatus.toLowerCase() + ")" : " (Idle)"
-    return "Antigravity" + status + "\n" + (provider.todayPrompts || 0) + " prompts today • " + (provider.currentModel || "Gemini")
+    var refMs = (provider && provider.lastFullRefreshMs > 0) ? provider.lastFullRefreshMs : (provider ? provider.lastUpdatedMs : 0)
+    var ageSec = refMs > 0 ? Math.max(0, Math.floor((root.nowMs - refMs) / 1000)) : -1
+    var refText = ""
+    if (ageSec >= 0) {
+      if (ageSec < 10) refText = " • Refreshed just now"
+      else if (ageSec < 60) refText = " • Refreshed " + ageSec + "s ago"
+      else if (ageSec < 3600) refText = " • Refreshed " + Math.floor(ageSec / 60) + "m ago"
+      else refText = " • Refreshed " + Math.floor(ageSec / 3600) + "h ago"
+    }
+    return "Antigravity" + status + "\n" + (provider.todayPrompts || 0) + " prompts today" + refText
   }
 
   width: button.implicitWidth
@@ -346,7 +373,7 @@ BarWidget {
 
   Timer {
     id: liveClockTimer
-    interval: 10000
+    interval: 1000
     running: root.popupOpen
     repeat: true
     onTriggered: root.nowMs = Date.now()
@@ -403,12 +430,30 @@ BarWidget {
         return provider.activeSessions.length
       return provider.hasActiveSession ? 1 : 0
     }
+    readonly property int lowestQuotaPercent: {
+      if (!provider || !provider.quotaGroups) return 100
+      var lowest = 100
+      var found = false
+      for (var i = 0; i < provider.quotaGroups.length; i++) {
+        var g = provider.quotaGroups[i]
+        var buckets = g.buckets || []
+        for (var j = 0; j < buckets.length; j++) {
+          var rem = buckets[j].remainingPercent
+          if (rem !== undefined && rem !== null) {
+            found = true
+            if (rem < lowest) lowest = rem
+          }
+        }
+      }
+      return found ? lowest : 100
+    }
     readonly property int promptCount: provider ? (provider.todayPrompts || 0) : 0
     readonly property int badgeCount: badgeMode === "prompts" ? promptCount : (badgeMode === "active" ? activeCount : 0)
     readonly property bool hasBadge: {
       if (badgeMode === "off") return false
       if (badgeMode === "prompts") return true
       if (badgeMode === "active") return activeCount > 0
+      if (badgeMode === "quota") return true
       return false
     }
 
@@ -468,8 +513,8 @@ BarWidget {
         id: badgeText
         visible: chip.hasBadge
         textFormat: Text.PlainText
-        text: String(chip.badgeCount)
-        color: root.isWorking ? "#10B981" : (root.isWaiting ? "#3B82F6" : root.dim)
+        text: chip.badgeMode === "quota" ? (chip.lowestQuotaPercent + "%") : String(chip.badgeCount)
+        color: chip.badgeMode === "quota" ? (chip.lowestQuotaPercent <= 15 ? root.urgent : (chip.lowestQuotaPercent <= 30 ? "#F59E0B" : root.accent)) : (root.isWorking ? "#10B981" : (root.isWaiting ? "#3B82F6" : root.dim))
         font.family: root.fontFamily
         font.pixelSize: 9
         font.bold: true
@@ -527,11 +572,11 @@ BarWidget {
     bar: root.bar
     open: root.popupOpen
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(390))
+    contentWidth: panel.fittedContentWidth(Style.space(450))
     contentHeight: {
       var headerH = (root.settingsMode ? settingsHeader.implicitHeight : statsHeader.implicitHeight) + panelSeparator.implicitHeight + 16
       var needed = headerH + contentColumn.implicitHeight + Style.space(12)
-      return panel.fittedContentHeight(needed, Style.space(640))
+      return panel.fittedContentHeight(needed, Style.space(760))
     }
 
     PanelKeyCatcher {
@@ -735,7 +780,7 @@ BarWidget {
 
         Text {
           textFormat: Text.PlainText
-          text: provider ? (provider.currentModel || "Antigravity") : ""
+          text: provider ? (provider.usageStatusText || "Idle") : "Idle"
           color: dim
           font.family: fontFamily
           font.pixelSize: 10
@@ -743,32 +788,68 @@ BarWidget {
           Layout.fillWidth: true
         }
 
-        Text {
-          textFormat: Text.PlainText
+        RowLayout {
+          id: refAgeRow
+          spacing: 3
           readonly property double refMs: (provider && provider.lastFullRefreshMs > 0) ? provider.lastFullRefreshMs : (provider ? provider.lastUpdatedMs : 0)
+          readonly property int ageSec: refMs > 0 ? Math.max(0, Math.floor((root.nowMs - refMs) / 1000)) : -1
           visible: !usageMain.refreshing && refMs > 0
-          readonly property int ageSec: refMs > 0 ? Math.floor((root.nowMs - refMs) / 1000) : -1
-          text: {
-            if (ageSec < 0) return ""
-            if (ageSec < 15) return "just now"
-            if (ageSec < 60) return ageSec + "s ago"
-            if (ageSec < 3600) return Math.floor(ageSec / 60) + "m ago"
-            return Math.floor(ageSec / 3600) + "h ago"
+
+          Text {
+            textFormat: Text.PlainText
+            text: ""
+            color: refAgeRow.ageSec > 300 ? root.urgent : dim
+            font.family: root.fontFamily
+            font.pixelSize: 8
+            opacity: 0.7
           }
-          color: ageSec > 300 ? root.urgent : dim
-          font.family: fontFamily
-          font.pixelSize: 9
-          opacity: 0.7
+
+          Text {
+            textFormat: Text.PlainText
+            text: {
+              var a = refAgeRow.ageSec
+              if (a < 0) return ""
+              if (a < 10) return "Refreshed just now"
+              if (a < 60) return "Refreshed " + a + "s ago"
+              if (a < 3600) return "Refreshed " + Math.floor(a / 60) + "m ago"
+              return "Refreshed " + Math.floor(a / 3600) + "h " + Math.floor((a % 3600) / 60) + "m ago"
+            }
+            color: refAgeRow.ageSec > 300 ? root.urgent : dim
+            font.family: fontFamily
+            font.pixelSize: 9
+            opacity: 0.8
+          }
         }
 
-        Text {
-          textFormat: Text.PlainText
+        RowLayout {
+          spacing: 3
           visible: usageMain.refreshing
-          text: "Updating…"
-          color: root.accent
-          font.family: fontFamily
-          font.pixelSize: 9
-          opacity: 0.8
+
+          Text {
+            textFormat: Text.PlainText
+            text: ""
+            color: root.accent
+            font.family: root.fontFamily
+            font.pixelSize: 8
+            transformOrigin: Item.Center
+
+            RotationAnimation on rotation {
+              running: usageMain.refreshing
+              loops: Animation.Infinite
+              from: 0
+              to: 360
+              duration: 800
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "Refreshing…"
+            color: root.accent
+            font.family: fontFamily
+            font.pixelSize: 9
+            opacity: 0.9
+          }
         }
       }
     }
@@ -792,13 +873,14 @@ BarWidget {
       }
 
       Button {
-        text: (root.refreshFlash || usageMain.refreshing) ? "" : ""
-        foreground: root.foreground
+        iconText: ""
+        iconSpinning: root.refreshFlash || usageMain.refreshing
+        foreground: (root.refreshFlash || usageMain.refreshing) ? root.accent : root.foreground
         tooltipText: "Refresh (r)"
         tooltipBackground: root.background
         tooltipForeground: root.foreground
         fontFamily: root.fontFamily
-        fontSize: 11
+        iconSize: 11
         horizontalPadding: 6
         verticalPadding: 4
         active: root.refreshFlash || usageMain.refreshing
@@ -991,27 +1073,90 @@ BarWidget {
     visible: !!provider && provider.ready && provider.hasLocalStats
     title: "Today & Totals"
 
-    RowLayout {
+    ColumnLayout {
       width: parent.width
-      spacing: Style.space(8)
+      spacing: Style.space(6)
 
-      StatBlock {
+      RowLayout {
         Layout.fillWidth: true
-        Layout.preferredWidth: 1
-        value: provider ? String(provider.todayPrompts || 0) : "0"
-        label: "prompts today"
+        spacing: Style.space(8)
+
+        StatBlock {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 1
+          value: provider ? String(provider.todayPrompts || 0) : "0"
+          label: "prompts today"
+        }
+        StatBlock {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 1
+          value: provider ? String(provider.todaySteps || 0) : "0"
+          label: "steps today"
+        }
+        StatBlock {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 1
+          value: provider ? usageMain.formatNumber(provider.todayTotalTokens || 0) : "0"
+          label: "tokens today"
+        }
+        StatBlock {
+          Layout.fillWidth: true
+          Layout.preferredWidth: 1
+          value: provider ? String(provider.totalPrompts || 0) : "0"
+          label: "total prompts"
+        }
       }
-      StatBlock {
+
+      Rectangle {
+        visible: !!provider && (provider.todayCacheReadTokens > 0 || provider.todayCacheHitRate > 0)
         Layout.fillWidth: true
-        Layout.preferredWidth: 1
-        value: provider ? String(provider.todaySteps || 0) : "0"
-        label: "steps today"
-      }
-      StatBlock {
-        Layout.fillWidth: true
-        Layout.preferredWidth: 1
-        value: provider ? String(provider.totalPrompts || 0) : "0"
-        label: "total prompts"
+        Layout.preferredHeight: 22
+        radius: 4
+        color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.08)
+        border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.22)
+        border.width: 1
+
+        RowLayout {
+          anchors.fill: parent
+          anchors.leftMargin: 8
+          anchors.rightMargin: 8
+          spacing: 6
+
+          Text {
+            textFormat: Text.PlainText
+            text: "⚡ Prompt Cache:"
+            color: root.accent
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            font.bold: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: (provider ? (provider.todayCacheHitRate || 0) : 0) + "% hit rate"
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            font.bold: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "·"
+            color: root.dim
+            font.pixelSize: 9
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "Saved " + usageMain.formatNumber(provider ? (provider.todayCacheReadTokens || 0) : 0) + " cached tokens"
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: 10
+            Layout.fillWidth: true
+            elide: Text.ElideRight
+          }
+        }
       }
     }
   }
@@ -1323,7 +1468,9 @@ BarWidget {
                 var p = pCount
                 var s = sCount
                 var sFmt = s >= 1000 ? (s / 1000).toFixed(1) + "k" : String(s)
-                return p + " prompts · " + sFmt + " steps"
+                var tok = modelCardRoot.timeRange === "today" ? Number(modelData.todayTokens || 0) : (modelCardRoot.timeRange === "week" ? Number(modelData.weekTokens || 0) : Number(modelData.tokens || 0))
+                var tFmt = tok > 0 ? (" · " + usageMain.formatNumber(tok) + " tok") : ""
+                return p + " prompts · " + sFmt + " steps" + tFmt
               }
               color: root.dim
               font.family: root.fontFamily
@@ -1513,6 +1660,7 @@ BarWidget {
           Rectangle {
             id: sessionItemCard
             Layout.fillWidth: true
+            Layout.leftMargin: (modelData.indent ? 16 : 0)
             implicitHeight: sessionCol.implicitHeight + 8
             radius: 4
             readonly property bool isHovered: sessionMouseArea.containsMouse || killMouse.containsMouse
@@ -1525,7 +1673,7 @@ BarWidget {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.resumeSession(modelData.conversationId, modelData.workspace)
+              onClicked: root.resumeSession(modelData.conversationId, modelData.workspace, modelData.preview || modelData.title, modelData.pid)
             }
 
             ColumnLayout {
@@ -1539,7 +1687,17 @@ BarWidget {
                 spacing: 6
 
                 Text {
-                  visible: index < 5
+                  visible: !!modelData.isSubagent
+                  textFormat: Text.PlainText
+                  text: "└─"
+                  color: root.accent
+                  font.family: fontFamily
+                  font.pixelSize: 10
+                  font.bold: true
+                }
+
+                Text {
+                  visible: index < 5 && !modelData.isSubagent
                   textFormat: Text.PlainText
                   text: "[" + (index + 1) + "]"
                   color: sessionItemCard.isHovered ? root.accent : root.dim
@@ -1561,6 +1719,27 @@ BarWidget {
 
                 RowLayout {
                   spacing: 4
+
+                  Rectangle {
+                    visible: !!modelData.isSubagent
+                    color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.15)
+                    border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.3)
+                    border.width: 1
+                    radius: 3
+                    Layout.preferredHeight: 14
+                    Layout.preferredWidth: subagentBadgeText.implicitWidth + 6
+
+                    Text {
+                      id: subagentBadgeText
+                      textFormat: Text.PlainText
+                      text: (modelData.agentName && modelData.agentName !== "Antigravity") ? modelData.agentName.toUpperCase() : "SUBAGENT"
+                      color: root.accent
+                      font.family: fontFamily
+                      font.pixelSize: 8
+                      font.bold: true
+                      anchors.centerIn: parent
+                    }
+                  }
 
                   Rectangle {
                     visible: !!modelData.isActive
@@ -1749,8 +1928,9 @@ BarWidget {
           fontFamily: root.fontFamily
           fontSize: 10
           options: [
-            { value: "active", label: "Active Sessions", tooltip: "Show badge count when Antigravity sessions are active" },
-            { value: "prompts", label: "Today's Prompts", tooltip: "Show total prompt count for today" },
+            { value: "active", label: "Active", tooltip: "Show badge count when Antigravity sessions are active" },
+            { value: "prompts", label: "Prompts", tooltip: "Show total prompt count for today" },
+            { value: "quota", label: "Quota %", tooltip: "Show lowest remaining quota percentage directly on bar" },
             { value: "off", label: "Off", tooltip: "Hide badge entirely" }
           ]
           value: root.draftValue("badgeMode", root.draftValue("showBadge", true) === false ? "off" : "active")
@@ -1852,6 +2032,64 @@ BarWidget {
           font.family: root.fontFamily
           font.pixelSize: 9
           wrapMode: Text.WordWrap
+        }
+      }
+    }
+
+    SectionCard {
+      title: "Live Hook Updates (Instant Refresh)"
+      subtitle: "Push instant updates from Antigravity lifecycle hooks instead of timed polling"
+
+      ColumnLayout {
+        width: parent.width
+        spacing: 8
+
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          wrapMode: Text.WordWrap
+          text: {
+            if (!root.provider || !root.provider.hooksKnown) return "Checking…"
+            return root.provider.hooksInstalled
+              ? "Installed — PreInvocation, PostInvocation, and Stop ping this widget the moment they fire."
+              : "Not installed — the widget only updates on its refresh interval."
+          }
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: 10
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: 8
+
+          Button {
+            text: (root.provider && root.provider.hooksInstalled) ? "Remove hooks" : "Install hooks"
+            foreground: root.foreground
+            tooltipText: (root.provider && root.provider.hooksInstalled)
+              ? "Remove these hook entries from ~/.gemini/config/hooks.json (a backup is written first)"
+              : "Add hook entries to ~/.gemini/config/hooks.json (a backup is written first)"
+            tooltipBackground: root.background
+            tooltipForeground: root.foreground
+            fontFamily: root.fontFamily
+            fontSize: 10
+            horizontalPadding: 8
+            verticalPadding: 4
+            enabled: !!root.provider && !root.provider.hooksBusy
+            onClicked: {
+              if (root.provider.hooksInstalled) root.provider.removeHooks()
+              else root.provider.installHooks()
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: !!root.provider && root.provider.hooksBusy
+            text: "working…"
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: 9
+          }
         }
       }
     }

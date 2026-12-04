@@ -24,6 +24,10 @@ from antigravity_usage_scanner import (
     normalize_timestamp_seconds,
     parse_transcripts,
     check_and_send_quota_notifications,
+    get_quota_backoff,
+    record_quota_failure,
+    record_quota_success,
+    prune_cli_logs,
 )
 
 
@@ -122,18 +126,31 @@ class TestAntigravityScanner(unittest.TestCase):
                 "type": "USER_INPUT",
                 "created_at": "2026-09-08T01:00:00Z",
                 "tool_calls": [{"name": "run_command"}]
+            }) + "\n" + json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-09-08T01:00:05Z",
+                "input_tokens": 1500,
+                "output_tokens": 200,
+                "cache_read_tokens": 300
             }) + "\n")
 
             # First parse: builds cache
-            tools1, models1, list1, latest1 = parse_transcripts(brain_dir, "2026-09-08", ["2026-09-08"], base_dir=pdir)
+            tools1, models1, list1, latest1, tokens1, extra1 = parse_transcripts(brain_dir, "2026-09-08", ["2026-09-08"], base_dir=pdir)
             self.assertEqual(tools1["run_command"], 1)
+            self.assertEqual(tokens1.get(latest1), 2000)
+            self.assertEqual(list1[0]["todayTokens"], 2000)
+            self.assertEqual(extra1["todayCacheReadTokens"], 300)
+            self.assertGreater(extra1["todayCacheHitRate"], 0)
 
             cache_file = pdir / "cache" / "transcript_stats_cache.json"
             self.assertTrue(cache_file.exists())
 
             # Second parse: reads from cache
-            tools2, models2, list2, latest2 = parse_transcripts(brain_dir, "2026-09-08", ["2026-09-08"], base_dir=pdir)
+            tools2, models2, list2, latest2, tokens2, extra2 = parse_transcripts(brain_dir, "2026-09-08", ["2026-09-08"], base_dir=pdir)
             self.assertEqual(tools2["run_command"], 1)
+            self.assertEqual(tokens2.get(latest2), 2000)
+            self.assertEqual(list2[0]["todayTokens"], 2000)
+            self.assertEqual(extra2["todayCacheReadTokens"], 300)
 
     def test_presence_flock_detection(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -279,13 +296,32 @@ class TestAntigravityScanner(unittest.TestCase):
                 check_and_send_quota_notifications(pdir, low_quota_groups, threshold_pct=15)
                 self.assertEqual(mock_run.call_count, 0)
 
-                # 4. Quota replenishes back to 100%
+                # 4. Quota replenishes back to 100%: sends 1 replenishment alert
                 check_and_send_quota_notifications(pdir, healthy_quota_groups, threshold_pct=15)
-                self.assertEqual(mock_run.call_count, 0)
+                self.assertEqual(mock_run.call_count, 1)
+                self.assertIn("Replenished", mock_run.call_args[0][0][7])
 
                 # 5. Quota drops again in the future: sends 1 notification
+                mock_run.reset_mock()
                 check_and_send_quota_notifications(pdir, low_quota_groups, threshold_pct=15)
                 self.assertEqual(mock_run.call_count, 1)
+
+    def test_group_session_hierarchy(self):
+        from antigravity_usage_scanner import group_session_hierarchy
+        sessions = [
+            {"conversationId": "parent-1", "title": "Main Project", "isSubagent": False, "parentConversationId": ""},
+            {"conversationId": "sub-1", "title": "Sub Task 1", "isSubagent": True, "parentConversationId": "parent-1"},
+            {"conversationId": "parent-2", "title": "Another Project", "isSubagent": False, "parentConversationId": ""},
+            {"conversationId": "sub-2", "title": "Sub Task 2", "isSubagent": True, "parentConversationId": "parent-1"},
+        ]
+        grouped = group_session_hierarchy(sessions)
+        self.assertEqual(len(grouped), 4)
+        self.assertEqual(grouped[0]["conversationId"], "parent-1")
+        self.assertEqual(grouped[1]["conversationId"], "sub-1")
+        self.assertEqual(grouped[1]["indent"], 1)
+        self.assertEqual(grouped[2]["conversationId"], "sub-2")
+        self.assertEqual(grouped[2]["indent"], 1)
+        self.assertEqual(grouped[3]["conversationId"], "parent-2")
 
     def test_concurrent_quota_notifications(self):
         """Verify concurrent multi-monitor scans do not send duplicate notifications."""
@@ -314,6 +350,50 @@ class TestAntigravityScanner(unittest.TestCase):
 
                 # Exactly ONE notification must be sent across all concurrent threads
                 self.assertEqual(mock_run.call_count, 1)
+
+    def test_quota_failure_backoff(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdir = Path(tmpdir)
+            # Initially no backoff
+            in_backoff, rem = get_quota_backoff(pdir)
+            self.assertFalse(in_backoff)
+            self.assertEqual(rem, 0.0)
+
+            # Record 1st failure -> 30s backoff
+            b1 = record_quota_failure(pdir, "UNAUTHENTICATED (code 401)")
+            self.assertEqual(b1, 30.0)
+            in_backoff, rem = get_quota_backoff(pdir)
+            self.assertTrue(in_backoff)
+            self.assertGreater(rem, 20.0)
+
+            # Record 2nd failure -> 60s backoff
+            b2 = record_quota_failure(pdir, "UNAUTHENTICATED (code 401)")
+            self.assertEqual(b2, 60.0)
+
+            # Record success -> backoff cleared
+            record_quota_success(pdir)
+            in_backoff, rem = get_quota_backoff(pdir)
+            self.assertFalse(in_backoff)
+            self.assertEqual(rem, 0.0)
+
+    def test_prune_cli_logs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdir = Path(tmpdir)
+            log_dir = pdir / "log"
+            log_dir.mkdir(parents=True)
+
+            # Create 40 dummy log files
+            for i in range(40):
+                f = log_dir / f"cli-2026090{i:02d}_120000.log"
+                f.write_text("test log")
+                # Ensure different modification times
+                os.utime(f, (1000 + i * 10, 1000 + i * 10))
+
+            # Prune keeping 10 logs (bypassing throttle with throttle_seconds=0)
+            deleted = prune_cli_logs(pdir, max_logs=10, throttle_seconds=0)
+            self.assertEqual(deleted, 30)
+            remaining = list(log_dir.glob("cli-*.log"))
+            self.assertEqual(len(remaining), 10)
 
 
 if __name__ == "__main__":
