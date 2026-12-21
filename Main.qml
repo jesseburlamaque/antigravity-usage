@@ -1,5 +1,4 @@
 import QtQuick
-import Quickshell
 import "providers"
 
 Item {
@@ -7,6 +6,7 @@ Item {
     visible: false
 
     property var settings: ({})
+    property bool popupOpen: false
 
     Antigravity {
         id: antigravityProvider
@@ -17,21 +17,32 @@ Item {
     property var provider: antigravityProvider
     property bool refreshing: antigravityProvider ? antigravityProvider.refreshing : false
     property int refreshIntervalSec: Math.max(10, Number(root.setting("refreshIntervalSec", 60)))
+    property int activeRefreshIntervalSec: Math.max(10, Number(root.setting("activeRefreshIntervalSec", 30)))
+    readonly property int effectiveRefreshIntervalMs: {
+        const idleSec = root.refreshIntervalSec
+        if (antigravityProvider && antigravityProvider.hasActiveSession) {
+            const activeSec = Math.min(idleSec, root.activeRefreshIntervalSec)
+            if (root.popupOpen)
+                return Math.min(10, activeSec) * 1000
+            return activeSec * 1000
+        }
+        return idleSec * 1000
+    }
 
     Timer {
         id: autoRefreshTimer
-        interval: (antigravityProvider && antigravityProvider.hasActiveSession) ? 10000 : (root.refreshIntervalSec * 1000)
+        interval: root.effectiveRefreshIntervalMs
         running: true
         repeat: true
-        triggeredOnStart: true
+        triggeredOnStart: false
         onTriggered: root.refreshAll()
     }
 
-    Connections {
-        target: antigravityProvider
-        function onHasActiveSessionChanged() {
+    Component.onCompleted: root.refreshAll()
+
+    onEffectiveRefreshIntervalMsChanged: {
+        if (autoRefreshTimer.running)
             autoRefreshTimer.restart()
-        }
     }
 
     function setting(name, fallback) {

@@ -14,10 +14,10 @@ Antigravity active session monitor, prompt metrics, tool telemetry, interactive 
 
 ### 1. Status Bar Icon & Live Badge
 - **Themed Vector Icon**: Clean 4-pointed sparkle icon dynamically colorized to match your active Omarchy theme foreground color via `MultiEffect`.
-- **State Pulse Indicator**: Color-coded pulse dot indicating real-time agent activity:
-  - 🟢 **Green (Pulsing)**: Agent is actively executing/thinking (`Working`).
+- **State Indicator**: High-contrast static status dot (0 FPS when unchanged for optimal battery/GPU efficiency) indicating real-time agent activity:
+  - 🟢 **Green**: Agent is actively executing/thinking (`Working`).
   - 🔵 **Blue**: Session is open but waiting for user input (`Waiting`).
-  - ⚪ **Transparent**: Idle (no active sessions).
+  - ⚪ **Hidden**: Idle (no active sessions).
 - **Configurable Bar Badge Mode**: Dynamic badge pill with configurable display modes:
   - `active` (Default): Number of concurrent background sessions currently running (auto-hides when idle for a clean bar).
   - `prompts`: Total prompts executed today (auto-hides when 0).
@@ -50,7 +50,7 @@ Antigravity active session monitor, prompt metrics, tool telemetry, interactive 
 - **Decoupled Quota Fetching**: Telemetry and popup opens remain instantaneous while quota limits update asynchronously in the background.
 - **Dynamic Configured Model**: Automatically detects default model selection from `~/.gemini/antigravity-cli/settings.json`.
 - **Fast Inode PID Resolution**: O(1) advisory lock lookup via `/proc/locks` for instant session termination (`killSession`).
-- **Adaptive Polling**: Automatically scales refresh frequency from 60s idle down to 10s when an active session is working, then returns to 60s when idle.
+- **Adaptive Polling**: Automatically scales refresh frequency from 60s idle to a configurable background active rate (default 30s when popup is closed, 10s while popup is open and active), reducing background subprocess overhead on battery.
 - **Today & Totals Summary**: Quick stats for prompts today, steps today, and cumulative total prompts.
 - **7-Day Activity Chart**: Daily prompt activity visualization across the past week.
 - **Tool Telemetry Breakdown**: Live call counters for tools (`run_command`, `write_to_file`, `replace_file_content`, `view_file`, `grep_search`, `find_by_name`, `subagents`, etc.).
@@ -151,7 +151,8 @@ Configuration lives in `~/.config/omarchy/shell.json` or can be adjusted directl
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `refreshIntervalSec` | integer (10–1800) | `60` | Telemetry refresh rate in seconds (adaptively scales to 10s when active) |
+| `refreshIntervalSec` | integer (10–1800) | `60` | Idle telemetry refresh rate in seconds |
+| `activeRefreshIntervalSec` | integer (10–300) | `30` | Active-session background refresh rate when popup is closed (scales to 10s while popup is open) |
 | `badgeMode` | enum (`active`, `prompts`, `off`) | `"active"` | Bar badge display mode (`active` sessions count, today's `prompts`, or disabled `off`) |
 | `enableQuotaAlerts` | boolean | `true` | Send desktop notifications when model quota falls below threshold |
 | `quotaAlertThreshold` | integer (5–50) | `15` | Low quota percentage alert threshold |

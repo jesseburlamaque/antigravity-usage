@@ -168,6 +168,7 @@ BarWidget {
   function defaultSettings() {
     return {
       refreshIntervalSec: 60,
+      activeRefreshIntervalSec: 30,
       badgeMode: "active",
       showBadge: true,
       enableQuotaAlerts: true,
@@ -181,6 +182,9 @@ BarWidget {
     var next = cloneObject(source, {}) || {}
     var refresh = Number(next.refreshIntervalSec === undefined || next.refreshIntervalSec === null ? 60 : next.refreshIntervalSec)
     next.refreshIntervalSec = Math.round(clamp(isFinite(refresh) ? refresh : 60, 10, 1800))
+
+    var activeRefresh = Number(next.activeRefreshIntervalSec === undefined || next.activeRefreshIntervalSec === null ? 30 : next.activeRefreshIntervalSec)
+    next.activeRefreshIntervalSec = Math.round(clamp(isFinite(activeRefresh) ? activeRefresh : 30, 10, 300))
 
     if (next.badgeMode !== undefined && next.badgeMode !== null) {
       var bm = String(next.badgeMode).toLowerCase().trim()
@@ -299,7 +303,7 @@ BarWidget {
 
   readonly property bool isLightTheme: {
     var fg = root.foreground
-    var bg = (bar && bar.background) ? bar.background : Color.background
+    var bg = (bar && bar.background) ? bar.background : (Color.background || root.background)
     var fgLum = 0.299 * fg.r + 0.587 * fg.g + 0.114 * fg.b
     var bgLum = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b
     return bgLum > 0.5 || fgLum < 0.5
@@ -355,6 +359,7 @@ BarWidget {
   Main {
     id: usageMain
     settings: root.settings
+    popupOpen: root.popupOpen
   }
 
   Timer {
@@ -444,23 +449,17 @@ BarWidget {
           colorizationColor: root.foreground
         }
 
-        // Active pulse glow
+        // Static status indicator (0 FPS when idle/unchanged)
         Rectangle {
-          width: 4
-          height: 4
-          radius: 2
+          id: statusDot
+          width: 5
+          height: 5
+          radius: 2.5
           anchors.right: parent.right
           anchors.bottom: parent.bottom
           anchors.margins: -1
           color: root.isWorking ? "#10B981" : (root.isWaiting ? "#3B82F6" : "transparent")
           visible: root.hasActiveSession
-
-          SequentialAnimation on opacity {
-            running: root.isWorking
-            loops: Animation.Infinite
-            NumberAnimation { from: 0.3; to: 1.0; duration: 600; easing.type: Easing.InOutQuad }
-            NumberAnimation { from: 1.0; to: 0.3; duration: 600; easing.type: Easing.InOutQuad }
-          }
         }
       }
 
@@ -580,9 +579,10 @@ BarWidget {
           foreground: root.foreground
 
           Item {
+            id: loadingGlowTrack
             anchors.fill: parent
             clip: true
-            visible: usageMain.refreshing
+            visible: root.popupOpen && usageMain.refreshing
 
             Rectangle {
               id: loadingGlow
@@ -594,7 +594,7 @@ BarWidget {
 
               NumberAnimation on x {
                 loops: Animation.Infinite
-                running: root.popupOpen && usageMain.refreshing
+                running: root.popupOpen && usageMain.refreshing && loadingGlow.visible && panelSeparator.width > 0
                 from: -loadingGlow.width
                 to: panelSeparator.width
                 duration: 800
@@ -623,7 +623,7 @@ BarWidget {
             spacing: 8
 
             SkeletonContent {
-              visible: !root.settingsMode && usageMain.refreshing && (!root.provider || !root.provider.ready || !root.provider.hasLocalStats)
+              visible: root.popupOpen && !root.settingsMode && usageMain.refreshing && (!root.provider || !root.provider.ready || !root.provider.hasLocalStats)
             }
 
             Text {
@@ -874,7 +874,7 @@ BarWidget {
 
     SequentialAnimation on opacity {
       loops: Animation.Infinite
-      running: root.popupOpen
+      running: root.popupOpen && skel.visible
       NumberAnimation { from: 0.4; to: 0.85; duration: 800; easing.type: Easing.InOutQuad }
       NumberAnimation { from: 0.85; to: 0.4; duration: 800; easing.type: Easing.InOutQuad }
     }
@@ -1119,7 +1119,7 @@ BarWidget {
                     return modelData.color || ((modelData.name || "").indexOf("Claude") !== -1 ? "#D97757" : root.accent)
                   }
                   radius: 2
-                  Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+                  Behavior on width { enabled: root.popupOpen; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
                 }
               }
 
@@ -1188,7 +1188,7 @@ BarWidget {
               implicitWidth: optText.implicitWidth + 8
               color: isSelected ? root.accent : (optMouse.containsMouse ? root.cardHover : "transparent")
 
-              Behavior on color { ColorAnimation { duration: 100 } }
+              Behavior on color { enabled: root.popupOpen; ColorAnimation { duration: 100 } }
 
               Text {
                 id: optText
@@ -1354,7 +1354,7 @@ BarWidget {
               width: parent.width * Math.min(1.0, Math.max(0.0, shareFrac))
               color: modelData.color || ((modelData.name || "").indexOf("Claude") !== -1 ? "#D97757" : root.accent)
               radius: 2
-              Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+              Behavior on width { enabled: root.popupOpen; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
             }
           }
         }
@@ -1420,7 +1420,7 @@ BarWidget {
               width: parent.width * (count / weekCardRoot.maxCount)
               color: root.alpha(foreground, 0.78)
               radius: 2
-              Behavior on width { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+              Behavior on width { enabled: root.popupOpen; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
             }
           }
 
@@ -1518,7 +1518,7 @@ BarWidget {
             readonly property bool isHovered: sessionMouseArea.containsMouse || killMouse.containsMouse
             color: isHovered ? root.cardHover : "transparent"
 
-            Behavior on color { ColorAnimation { duration: 120 } }
+            Behavior on color { enabled: root.popupOpen; ColorAnimation { duration: 120 } }
 
             MouseArea {
               id: sessionMouseArea
@@ -1569,7 +1569,7 @@ BarWidget {
                     Layout.preferredHeight: 14
                     Layout.preferredWidth: 14
 
-                    Behavior on color { ColorAnimation { duration: 80 } }
+                    Behavior on color { enabled: root.popupOpen; ColorAnimation { duration: 80 } }
 
                     Text {
                       textFormat: Text.PlainText
@@ -1705,6 +1705,7 @@ BarWidget {
 
     readonly property bool editorActive: Boolean(
       (refreshIntervalField && refreshIntervalField.field && refreshIntervalField.field.activeFocus)
+      || (activeRefreshIntervalField && activeRefreshIntervalField.field && activeRefreshIntervalField.field.activeFocus)
       || (alertThresholdField && alertThresholdField.field && alertThresholdField.field.activeFocus)
       || (recentSessionsLimitField && recentSessionsLimitField.field && recentSessionsLimitField.field.activeFocus)
       || (terminalField && terminalField.activeFocus)
@@ -1712,7 +1713,7 @@ BarWidget {
 
     SectionCard {
       title: "Refresh Interval"
-      subtitle: "Telemetry and quota polling rate (scales to 10s when active)"
+      subtitle: "Idle and background active polling rates (10s while popup is open and active)"
 
       ColumnLayout {
         width: parent.width
@@ -1720,16 +1721,30 @@ BarWidget {
 
         NumberField {
           id: refreshIntervalField
-          label: "Refresh interval (seconds)"
+          label: "Idle refresh interval (seconds)"
           value: Number(root.draftValue("refreshIntervalSec", 60))
           from: 10
           to: 1800
           stepSize: 10
           fieldWidth: parent.width
           foreground: root.foreground
-          accent: Color.accent
+          accent: root.accent
           fontFamily: root.fontFamily
           onModified: function(value) { root.setDraftValue("refreshIntervalSec", value) }
+        }
+
+        NumberField {
+          id: activeRefreshIntervalField
+          label: "Active session interval when closed (seconds)"
+          value: Number(root.draftValue("activeRefreshIntervalSec", 30))
+          from: 10
+          to: 300
+          stepSize: 5
+          fieldWidth: parent.width
+          foreground: root.foreground
+          accent: root.accent
+          fontFamily: root.fontFamily
+          onModified: function(value) { root.setDraftValue("activeRefreshIntervalSec", value) }
         }
       }
     }
@@ -1806,7 +1821,7 @@ BarWidget {
           stepSize: 5
           fieldWidth: parent.width
           foreground: root.foreground
-          accent: Color.accent
+          accent: root.accent
           fontFamily: root.fontFamily
           enabled: root.draftValue("enableQuotaAlerts", true) !== false
           opacity: enabled ? 1.0 : 0.45
@@ -1874,7 +1889,7 @@ BarWidget {
           stepSize: 1
           fieldWidth: parent.width
           foreground: root.foreground
-          accent: Color.accent
+          accent: root.accent
           fontFamily: root.fontFamily
           onModified: function(value) { root.setDraftValue("recentSessionsLimit", value) }
         }
