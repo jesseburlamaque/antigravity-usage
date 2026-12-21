@@ -475,6 +475,43 @@ class TestAntigravityScanner(unittest.TestCase):
             self.assertEqual(session_stats["session-1"]["prompts"], 1)
             self.assertEqual(session_stats["session-1"]["steps"], 6)
 
+    def test_collector_limits_only_emits_full_record(self):
+        import subprocess
+        collector_path = Path(__file__).resolve().parent.parent / "bin" / "omarchy-agent-usage-antigravity"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_dir = Path(tmpdir) / "antigravity-cli"
+            cache_dir = base_dir / "cache"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "quota_usage_cache.json").write_text(json.dumps({
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{
+                        "id": "gemini-weekly",
+                        "name": "Weekly Limit Remaining",
+                        "remaining_fraction": 0.85,
+                        "reset_time": "2026-09-11T02:24:22Z",
+                    }],
+                }]
+            }))
+
+            env = os.environ.copy()
+            env["ANTIGRAVITY_DATA_DIR"] = str(base_dir)
+
+            for extra_args in ([], ["--limits-only"]):
+                res = subprocess.run(
+                    [sys.executable, str(collector_path), *extra_args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                payload = json.loads(res.stdout)
+                self.assertIsInstance(payload, dict)
+                self.assertEqual(payload.get("id"), "antigravity")
+                self.assertEqual(payload.get("name"), "Antigravity")
+                self.assertIsInstance(payload.get("limits"), list)
+                self.assertGreater(len(payload["limits"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

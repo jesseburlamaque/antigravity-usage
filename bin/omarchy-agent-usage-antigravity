@@ -78,14 +78,15 @@ def collect(base_dir: Path, force: bool = False) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Antigravity Usage Collector for Omarchy")
     parser.add_argument("--force", action="store_true", help="Bypass cache and force refresh")
-    parser.add_argument("--limits-only", action="store_true", help="Emit limits array only")
+    parser.add_argument(
+        "--limits-only",
+        action="store_true",
+        help="Reuse cached local stats while emitting the full usage record with limits",
+    )
     args = parser.parse_args()
 
     record = collect(default_base_dir(), force=args.force)
-    if args.limits_only:
-        print(json.dumps(record.get("limits", []), indent=2, ensure_ascii=False))
-    else:
-        print(json.dumps(record, indent=2, ensure_ascii=False))
+    print(json.dumps(record, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":
