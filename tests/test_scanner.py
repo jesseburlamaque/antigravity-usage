@@ -25,6 +25,9 @@ from antigravity_usage_scanner import (
     normalize_timestamp_seconds,
     parse_transcripts,
     check_and_send_quota_notifications,
+    kill_session,
+    is_valid_conversation_id,
+    neutralize_markup,
 )
 
 
@@ -511,6 +514,41 @@ class TestAntigravityScanner(unittest.TestCase):
                 self.assertEqual(payload.get("name"), "Antigravity")
                 self.assertIsInstance(payload.get("limits"), list)
                 self.assertGreater(len(payload["limits"]), 0)
+
+    def test_kill_session_rejects_traversal_and_invalid_ids(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_dir = Path(tmpdir) / "antigravity-cli"
+            (base_dir / "presence").mkdir(parents=True)
+            outside_file = base_dir / "outside.lock"
+            outside_file.write_text("keep")
+
+            for bad_id in ("../outside", "..", "-flag", "a/b", "", "a\x00b"):
+                self.assertFalse(is_valid_conversation_id(bad_id))
+                self.assertFalse(kill_session(bad_id, base_dir))
+
+            self.assertTrue(outside_file.exists())
+
+    def test_quota_notification_neutralizes_markup(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdir = Path(tmpdir)
+            groups = [{
+                "name": '<img src="https://example.invalid/tracker">Group',
+                "buckets": [{
+                    "id": "b1",
+                    "name": "<b>5-Hour</b>",
+                    "remainingPercent": 5,
+                }],
+            }]
+            with patch("subprocess.run") as mock_run:
+                check_and_send_quota_notifications(pdir, groups, threshold_pct=15)
+                self.assertEqual(mock_run.call_count, 1)
+                cmd = mock_run.call_args[0][0]
+                details = cmd[8]
+                self.assertNotIn("<", details)
+                self.assertNotIn(">", details)
+                self.assertIn("Group", details)
+                self.assertIn("5-Hour", details)
 
 
 if __name__ == "__main__":

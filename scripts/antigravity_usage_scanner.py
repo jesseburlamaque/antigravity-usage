@@ -114,6 +114,18 @@ def sanitize_plain_text(val: Any, max_len: int = 250) -> str:
     return text[:max_len]
 
 
+def neutralize_markup(val: Any, max_len: int = 250) -> str:
+    """Sanitize plain text and neutralize HTML/rich-text angle brackets for shared UI sinks."""
+    return sanitize_plain_text(val, max_len=max_len).replace("<", "\u2039").replace(">", "\u203A")
+
+
+def is_valid_conversation_id(cid: Any) -> bool:
+    """Validate conversation IDs to prevent path traversal or CLI flag injection."""
+    if not isinstance(cid, str):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", cid)) and ".." not in cid
+
+
 def recent_date_strings() -> list[str]:
     today = dt.datetime.now().date()
     return [date_string(today - dt.timedelta(days=offset)) for offset in range(6, -1, -1)]
@@ -366,8 +378,18 @@ def parse_presence(presence_dir: Path) -> set[str]:
 def kill_session(cid: str, base_dir: Path) -> bool:
     """Find process holding lock for conversationId and terminate it cleanly."""
     import signal
-    pids = set()
+    if not is_valid_conversation_id(cid):
+        return False
+    presence_dir = (base_dir / "presence").resolve()
     lock_file = base_dir / "presence" / f"{cid}.lock"
+    if lock_file.is_symlink():
+        return False
+    try:
+        if lock_file.resolve().parent != presence_dir:
+            return False
+    except OSError:
+        return False
+    pids = set()
 
     # 1. Fast O(1) PID resolution from /proc/locks by inode
     if lock_file.exists():
@@ -1334,7 +1356,7 @@ def check_and_send_quota_notifications(
                     rem_frac = b.get("remainingFraction", 1.0)
                     rem_pct = round(rem_frac * 100)
                 if rem_pct <= threshold_pct:
-                    label = b.get("label") or b.get("name") or "Limit"
+                    label = neutralize_markup(b.get("label") or b.get("name") or "Limit", max_len=80)
                     low_buckets.append(f"{label} ({rem_pct}%)")
                     min_pct = min(min_pct, rem_pct)
 
@@ -1363,8 +1385,9 @@ def check_and_send_quota_notifications(
                 should_notify = True
 
             if should_notify:
+                safe_group_name = neutralize_markup(g_name, max_len=80)
                 headline = f"Antigravity Quota Low ({min_pct}% remaining)"
-                details = f"{g_name}: {', '.join(low_buckets)} remaining."
+                details = f"{safe_group_name}: {', '.join(low_buckets)} remaining."
                 urgency = "critical" if min_pct <= 5 else "normal"
 
                 cmd = [

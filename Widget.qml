@@ -9,7 +9,7 @@ import qs.Ui
 
 BarWidget {
   id: root
-  moduleName: "jesseburlamaque.antigravity-usage"
+  moduleName: "io.github.jesseburlamaque.antigravity-usage"
 
   property bool popupOpen: false
   property bool settingsMode: false
@@ -75,10 +75,22 @@ BarWidget {
     usageMain.refreshAll(force === true)
   }
 
+  function isValidConversationId(conversationId) {
+    var cid = String(conversationId || "").trim()
+    return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(cid) && cid.indexOf("..") === -1
+  }
+
+  function neutralizeMarkup(value) {
+    return String(value === undefined || value === null ? "" : value)
+      .replace(/</g, "\u2039")
+      .replace(/>/g, "\u203A")
+  }
+
   function getTerminalArgs(cmdArgs, workspacePath) {
     var termSetting = (root.settings && root.settings.terminalCommand) ? String(root.settings.terminalCommand).trim() : ""
-    var ws = workspacePath || ""
+    var ws = workspacePath ? String(workspacePath).trim() : ""
     if (ws.indexOf("file://") === 0) ws = decodeURIComponent(ws.substring(7))
+    if (ws.indexOf("-") === 0) ws = ""
 
     if (!termSetting) {
       var args = ["xdg-terminal-exec"]
@@ -123,8 +135,9 @@ BarWidget {
   }
 
   function resumeSession(conversationId, workspacePath) {
-    if (!conversationId) return
-    var args = getTerminalArgs(["agy", "--conversation", conversationId], workspacePath)
+    if (!isValidConversationId(conversationId)) return
+    var cid = String(conversationId).trim()
+    var args = getTerminalArgs(["agy", "--conversation", cid], workspacePath)
     try {
       Quickshell.execDetached(["uwsm-app", "--"].concat(args))
     } catch (e) {
@@ -144,11 +157,12 @@ BarWidget {
   }
 
   function killSession(conversationId) {
-    if (!conversationId) return
+    if (!isValidConversationId(conversationId)) return
+    var cid = String(conversationId).trim()
     var scannerPath = root.provider ? root.provider.scannerScriptPath : ""
     if (scannerPath) {
       try {
-        Quickshell.execDetached(["python3", scannerPath, "--kill", conversationId])
+        Quickshell.execDetached(["python3", scannerPath, "--kill", cid])
         root.triggerRefresh(false)
         killRefreshTimer.restart()
       } catch (e) {
@@ -363,11 +377,13 @@ BarWidget {
   function tooltipText() {
     if (!provider) return "Antigravity Usage"
     var count = provider.activeSessions ? provider.activeSessions.length : (provider.hasActiveSession ? 1 : 0)
-    var status = provider.hasActiveSession ? " (" + count + " " + (count === 1 ? "session" : "sessions") + " " + provider.activeStatus.toLowerCase() + ")" : " (Idle)"
+    var activeStatusStr = neutralizeMarkup(provider.activeStatus || "Idle").toLowerCase()
+    var modelStr = neutralizeMarkup(provider.currentModel || "Gemini")
+    var status = provider.hasActiveSession ? " (" + count + " " + (count === 1 ? "session" : "sessions") + " " + activeStatusStr + ")" : " (Idle)"
     if (root.isTokenMode) {
-      return "Antigravity" + status + "\n" + root.formatTokens(provider.todayTotalTokens || 0) + " tokens today • " + (provider.currentModel || "Gemini")
+      return "Antigravity" + status + "\n" + root.formatTokens(provider.todayTotalTokens || 0) + " tokens today • " + modelStr
     }
-    return "Antigravity" + status + "\n" + (provider.todayPrompts || 0) + " prompts today • " + (provider.currentModel || "Gemini")
+    return "Antigravity" + status + "\n" + (provider.todayPrompts || 0) + " prompts today • " + modelStr
   }
 
   width: button.implicitWidth
@@ -411,7 +427,7 @@ BarWidget {
   }
 
   IpcHandler {
-    target: "jesseburlamaque.antigravity-usage"
+    target: "io.github.jesseburlamaque.antigravity-usage"
     function open(): string { root.showUsage(); root.popupOpen = true; return "ok" }
     function close(): string { root.close(); return "ok" }
     function toggle(): string {

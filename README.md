@@ -1,6 +1,6 @@
 # Antigravity Usage for Omarchy
 
-[![Built for Omarchy: Plugin](https://raw.githubusercontent.com/tcballard/omarchy-badges/75975e5b5bf75e7ede3764bcd2950046f7abfe2c/badges/v1/omarchy-plugin.svg)](https://omarchyplugins.com/plugin.html?id=jesseburlamaque.antigravity-usage)
+[![Built for Omarchy: Plugin](https://raw.githubusercontent.com/tcballard/omarchy-badges/75975e5b5bf75e7ede3764bcd2950046f7abfe2c/badges/v1/omarchy-plugin.svg)](https://omarchyplugins.com/plugin.html?id=io.github.jesseburlamaque.antigravity-usage)
 
 Antigravity active session monitor, prompt metrics, tool telemetry, interactive session launcher, and 7-day usage stats in the Omarchy top bar.
 
@@ -59,7 +59,7 @@ Antigravity active session monitor, prompt metrics, tool telemetry, interactive 
 - **Smart Presence & Lock Pruning**: High-speed responses with automatic pruning of unheld presence locks older than 48 hours.
 
 ### 6. Dual Omarchy Integration
-- **Standalone Bar Widget**: Full-featured QML popup panel (`jesseburlamaque.antigravity-usage`).
+- **Standalone Bar Widget**: Full-featured QML popup panel (`io.github.jesseburlamaque.antigravity-usage`).
 - **Native Agents Panel Collector**: Includes companion binary (`bin/omarchy-agent-usage-antigravity`) compatible with Omarchy's system-wide `omarchy.agents` contract (`--limits-only`).
 
 ---
@@ -85,7 +85,7 @@ To also include Antigravity as a tab inside Omarchy's built-in Agents panel:
 
 ```sh
 mkdir -p ~/.local/bin
-ln -sf ~/.config/omarchy/plugins/jesseburlamaque.antigravity-usage/bin/omarchy-agent-usage-antigravity ~/.local/bin/omarchy-agent-usage-antigravity
+ln -sf ~/.config/omarchy/plugins/io.github.jesseburlamaque.antigravity-usage/bin/omarchy-agent-usage-antigravity ~/.local/bin/omarchy-agent-usage-antigravity
 ```
 
 ---
@@ -93,7 +93,7 @@ ln -sf ~/.config/omarchy/plugins/jesseburlamaque.antigravity-usage/bin/omarchy-a
 ## Update
 
 ```sh
-omarchy plugin update jesseburlamaque.antigravity-usage --yes
+omarchy plugin update io.github.jesseburlamaque.antigravity-usage --yes
 omarchy restart shell
 ```
 
@@ -104,7 +104,7 @@ omarchy restart shell
 To remove the plugin from Omarchy:
 
 ```sh
-omarchy plugin remove jesseburlamaque.antigravity-usage
+omarchy plugin remove io.github.jesseburlamaque.antigravity-usage
 omarchy restart shell
 ```
 
@@ -136,16 +136,16 @@ rm -f ~/.local/bin/omarchy-agent-usage-antigravity
 
 ### IPC Commands & Custom Keybindings
 
-The widget registers an IPC target (`jesseburlamaque.antigravity-usage`), allowing compositor keybindings (e.g. Hyprland / Sway):
+The widget registers an IPC target (`io.github.jesseburlamaque.antigravity-usage`), allowing compositor keybindings (e.g. Hyprland / Sway):
 
 | Action | Command |
 |---|---|
-| Toggle popup | `omarchy-shell shell toggle jesseburlamaque.antigravity-usage` |
-| Open popup | `omarchy-shell shell summon jesseburlamaque.antigravity-usage` |
-| Close popup | `omarchy-shell shell hide jesseburlamaque.antigravity-usage` |
-| Toggle Prompts/Tokens | `omarchy-shell ipc call jesseburlamaque.antigravity-usage toggleMode` |
-| Refresh telemetry | `omarchy-shell ipc call jesseburlamaque.antigravity-usage refresh` |
-| Open settings | `omarchy-shell ipc call jesseburlamaque.antigravity-usage settings` |
+| Toggle popup | `omarchy-shell shell toggle io.github.jesseburlamaque.antigravity-usage` |
+| Open popup | `omarchy-shell shell summon io.github.jesseburlamaque.antigravity-usage` |
+| Close popup | `omarchy-shell shell hide io.github.jesseburlamaque.antigravity-usage` |
+| Toggle Prompts/Tokens | `omarchy-shell ipc call io.github.jesseburlamaque.antigravity-usage toggleMode` |
+| Refresh telemetry | `omarchy-shell ipc call io.github.jesseburlamaque.antigravity-usage refresh` |
+| Open settings | `omarchy-shell ipc call io.github.jesseburlamaque.antigravity-usage settings` |
 
 ---
 
