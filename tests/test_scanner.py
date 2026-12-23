@@ -39,6 +39,7 @@ from antigravity_usage_scanner import (
     serialize_bounded_result,
     _run_bounded_command,
     _is_antigravity_identity,
+    _fdinfo_holds_write_flock,
 )
 
 
@@ -748,9 +749,90 @@ class TestAntigravityScanner(unittest.TestCase):
         }
         serialized = serialize_bounded_result(huge_result, max_bytes=4096)
         self.assertLessEqual(len(serialized.encode("utf-8")), 4096)
+        self.assertTrue(serialized.isascii())
         parsed = json.loads(serialized)
         self.assertEqual(parsed["id"], "antigravity")
         self.assertTrue(parsed["ready"])
+
+    def test_fdinfo_verifies_lock_owner_pid(self):
+        from unittest.mock import patch
+
+        sample = b"pos:\t0\nflags:\t02000000\nino:\t12345\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 00:20:12345 0 EOF\n"
+        with patch("antigravity_usage_scanner._read_bounded_proc_bytes", return_value=sample):
+            self.assertTrue(_fdinfo_holds_write_flock(4242, "3", 12345))
+            # Different PID (e.g., child that inherited fd) must be rejected
+            self.assertFalse(_fdinfo_holds_write_flock(9999, "3", 12345))
+            # Different inode must be rejected
+            self.assertFalse(_fdinfo_holds_write_flock(4242, "3", 54321))
+
+    def test_hardlink_protection_on_cache_locks_and_flags(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            victim_file = root / "victim.txt"
+            victim_file.write_text("do not truncate or chmod")
+            os.chmod(victim_file, 0o644)
+
+            base = root / "antigravity-cli"
+            cache = base / "cache"
+            cache.mkdir(parents=True)
+
+            os.link(victim_file, cache / "quota_refresh.flag")
+            os.link(victim_file, cache / "quota_notification.lock")
+            os.link(victim_file, cache / "scanner_cache.json")
+
+            # 1. Permission repair must not chmod multiply linked files
+            tighten_existing_cache_files(cache)
+            self.assertEqual(stat.S_IMODE(victim_file.stat().st_mode), 0o644)
+
+            # 2. open_private_file must refuse hard-linked files without truncating or chmodding
+            with self.assertRaises(OSError):
+                open_private_file(cache / "quota_refresh.flag", os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+            self.assertEqual(victim_file.read_text(), "do not truncate or chmod")
+            self.assertEqual(stat.S_IMODE(victim_file.stat().st_mode), 0o644)
+
+            # 3. write_private_json and read_bounded_json must reject hard-linked cache files
+            with self.assertRaises(OSError):
+                write_private_json(cache / "scanner_cache.json", {"x": 1})
+            with self.assertRaises(OSError):
+                read_bounded_json(cache / "scanner_cache.json", require_private_dir=True)
+            self.assertEqual(victim_file.read_text(), "do not truncate or chmod")
+
+            # 4. trigger_bg_quota_refresh and quota notifications must not touch hard-linked flag/lock
+            with patch("subprocess.Popen") as mock_popen:
+                trigger_bg_quota_refresh(base, "agy")
+                mock_popen.assert_not_called()
+            with patch("subprocess.run") as mock_run:
+                check_and_send_quota_notifications(
+                    base,
+                    [{"name": "Gemini", "buckets": [{"id": "b1", "name": "5h", "remainingPercent": 1}]}],
+                    threshold_pct=15,
+                )
+                mock_run.assert_not_called()
+            self.assertEqual(victim_file.read_text(), "do not truncate or chmod")
+            self.assertEqual(stat.S_IMODE(victim_file.stat().st_mode), 0o644)
+
+    def test_bounded_transcript_discovery_respects_entry_cap(self):
+        from unittest.mock import patch
+        import antigravity_usage_scanner as scanner_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            brain_dir = base / "brain"
+            for i in range(10):
+                tpath = brain_dir / f"sess-{i}" / ".system_generated" / "logs" / "transcript.jsonl"
+                tpath.parent.mkdir(parents=True, exist_ok=True)
+                tpath.write_text(json.dumps({
+                    "type": "USER_INPUT",
+                    "created_at": "2026-09-08T01:00:00Z",
+                    "tool_calls": [{"name": f"tool_{i}"}],
+                }) + "\n")
+
+            with patch.object(scanner_mod, "_MAX_BRAIN_ENTRIES_SCANNED", 3), \
+                 patch.object(scanner_mod, "_MAX_TRANSCRIPT_FILES", 2):
+                tools, _, _, _ = parse_transcripts(brain_dir, "2026-09-08", ["2026-09-08"], base_dir=base)
+                self.assertLessEqual(len(tools), 2)
 
 
 if __name__ == "__main__":

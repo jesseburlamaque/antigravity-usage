@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jesseburlamaque.antigravity-usage",
   "name": "Antigravity Usage",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "author": "Jesse Burlamaque & contributors",
   "license": "MIT",
   "description": "Antigravity active sessions, live quota limits (/usage) or actual token usage, model breakdown, prompt history, and tool telemetry in the Omarchy bar.",

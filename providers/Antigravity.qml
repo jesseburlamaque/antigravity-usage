@@ -107,13 +107,15 @@ Item {
         running: false
         command: []
 
+        // Empty splitMarker disables delimiter-wait buffering so size guards apply
+        // immediately on every raw pipe read chunk.
         stdout: SplitParser {
-            splitMarker: "\n"
-            onRead: function(line) {
+            splitMarker: ""
+            onRead: function(data) {
                 if (root.stdoutOverflow || root.scannerTimedOut)
                     return
-                var chunk = String(line)
-                var nextLen = root.stdoutChars + chunk.length + 1
+                var chunk = String(data)
+                var nextLen = root.stdoutChars + chunk.length
                 if (nextLen > root.maxScannerOutputChars) {
                     root.stdoutOverflow = true
                     root.stdoutChunks = []
@@ -128,23 +130,23 @@ Item {
         }
 
         stderr: SplitParser {
-            splitMarker: "\n"
-            onRead: function(line) {
+            splitMarker: ""
+            onRead: function(data) {
                 if (root.stderrChars >= root.maxScannerStderrChars)
                     return
-                var chunk = String(line)
+                var chunk = String(data)
                 var remaining = root.maxScannerStderrChars - root.stderrChars
                 if (chunk.length > remaining)
                     chunk = chunk.substring(0, remaining)
                 root.stderrChunks.push(chunk)
-                root.stderrChars += chunk.length + 1
+                root.stderrChars += chunk.length
             }
         }
 
         onExited: function(exitCode, exitStatus) {
             scannerTimeoutTimer.stop()
-            var output = (!root.stdoutOverflow && !root.scannerTimedOut) ? root.stdoutChunks.join("\n") : ""
-            var errText = root.stderrChunks.join("\n").trim()
+            var output = (!root.stdoutOverflow && !root.scannerTimedOut) ? root.stdoutChunks.join("") : ""
+            var errText = root.stderrChunks.join("").trim()
             var overflowed = root.stdoutOverflow
             var timedOut = root.scannerTimedOut
 

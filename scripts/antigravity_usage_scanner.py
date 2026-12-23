@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import heapq
 import json
 import os
 import re
@@ -43,6 +44,9 @@ _MAX_LIMITS = 50
 _MAX_TOOL_CALLS_PER_STEP = 200
 _MAX_CONVERSATION_DBS = 1000
 _MAX_SUMMARY_ROWS = 2000
+_MAX_BRAIN_ENTRIES_SCANNED = 2000
+_MAX_CONV_ENTRIES_SCANNED = 2000
+_MAX_PRESENCE_ENTRIES_SCANNED = 1000
 
 
 def default_base_dir() -> Path:
@@ -126,7 +130,12 @@ def tighten_existing_cache_files(cache_dir: Path) -> None:
             try:
                 fd = os.open(name, o_flags, dir_fd=dir_fd)
                 st = os.fstat(fd)
-                if stat.S_ISREG(st.st_mode) and st.st_uid == my_uid and (st.st_mode & 0o077):
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and st.st_uid == my_uid
+                    and st.st_nlink == 1
+                    and (st.st_mode & 0o077)
+                ):
                     os.fchmod(fd, 0o600)
             except OSError:
                 pass
@@ -141,7 +150,7 @@ def tighten_existing_cache_files(cache_dir: Path) -> None:
 
 
 def open_private_file(path: Path, flags: int, mode: int = 0o600):
-    """Open or create a regular file inside a validated 0700 directory without following symlinks."""
+    """Open or create a single-link regular file inside a validated 0700 directory without following symlinks."""
     dir_fd = _open_private_dir_fd(path.parent, create=True, enforce_mode=True)
     truncate = bool(flags & os.O_TRUNC)
     safe_flags = (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
@@ -153,6 +162,8 @@ def open_private_file(path: Path, flags: int, mode: int = 0o600):
             raise OSError(f"Refusing non-regular file: {path}")
         if st.st_uid != os.getuid():
             raise PermissionError(f"File not owned by current user: {path}")
+        if st.st_nlink != 1:
+            raise OSError(f"Refusing multiply linked file: {path}")
         if truncate:
             os.ftruncate(fd, 0)
         os.fchmod(fd, mode)
@@ -183,6 +194,8 @@ def read_bounded_json(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Refusing non-regular file: {path}")
+        if require_private_dir and (st.st_uid != os.getuid() or st.st_nlink != 1):
+            raise OSError(f"Refusing untrusted or multiply linked cache file: {path}")
         if st.st_size > max_bytes:
             raise ValueError(f"JSON file exceeds max size ({max_bytes} bytes): {path}")
         with os.fdopen(fd, "rb") as f:
@@ -205,11 +218,16 @@ def write_private_json(path: Path, payload: Any, *, indent: int | None = None) -
     dir_fd = _open_private_dir_fd(path.parent, create=True, enforce_mode=True)
     tmp_name: str | None = None
     try:
-        # Refuse if destination already exists as a symlink or non-regular file.
+        # Refuse if destination already exists as a symlink, non-regular, foreign-owned, or multiply linked file.
         try:
             dst_st = os.lstat(path.name, dir_fd=dir_fd)
-            if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode):
-                raise OSError(f"Refusing to overwrite symlink or non-regular file: {path}")
+            if (
+                stat.S_ISLNK(dst_st.st_mode)
+                or not stat.S_ISREG(dst_st.st_mode)
+                or dst_st.st_uid != os.getuid()
+                or dst_st.st_nlink != 1
+            ):
+                raise OSError(f"Refusing to overwrite symlink, multiply linked, or non-regular file: {path}")
         except FileNotFoundError:
             pass
 
@@ -651,37 +669,48 @@ def prune_stale_locks(presence_dir: Path) -> None:
     except OSError:
         return
     now = time.time()
+    my_uid = os.getuid()
     o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
-        for name in os.listdir(dir_fd):
-            if not name.endswith(".lock"):
-                continue
-            fd = -1
-            try:
-                fd = os.open(name, o_flags, dir_fd=dir_fd)
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
+        scanned = 0
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                if scanned >= _MAX_PRESENCE_ENTRIES_SCANNED:
+                    break
+                scanned += 1
+                name = entry.name
+                if not name.endswith(".lock"):
                     continue
-                if now - st.st_mtime < _STALE_LOCK_THRESHOLD_SECS:
-                    continue
+                fd = -1
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fd = os.open(name, o_flags, dir_fd=dir_fd)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid or st.st_nlink != 1:
+                        continue
+                    if now - st.st_mtime < _STALE_LOCK_THRESHOLD_SECS:
+                        continue
                     try:
-                        cur_st = os.lstat(name, dir_fd=dir_fd)
-                        if cur_st.st_dev == st.st_dev and cur_st.st_ino == st.st_ino:
-                            os.unlink(name, dir_fd=dir_fd)
-                    finally:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                except (BlockingIOError, OSError):
-                    pass  # Still held — skip
-            except (FileNotFoundError, OSError):
-                pass
-            finally:
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        try:
+                            cur_st = os.lstat(name, dir_fd=dir_fd)
+                            if (
+                                cur_st.st_dev == st.st_dev
+                                and cur_st.st_ino == st.st_ino
+                                and cur_st.st_nlink == 1
+                            ):
+                                os.unlink(name, dir_fd=dir_fd)
+                        finally:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                    except (BlockingIOError, OSError):
+                        pass  # Still held — skip
+                except (FileNotFoundError, OSError):
+                    pass
+                finally:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
     finally:
         os.close(dir_fd)
 
@@ -697,43 +726,49 @@ def parse_presence(presence_dir: Path) -> set[str]:
     flocked_inodes = get_flocked_inodes()
     o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     try:
-        for name in os.listdir(dir_fd):
-            if not name.endswith(".lock"):
-                continue
-            cid = sanitize_plain_text(name[:-5], 100)
-            if not cid:
-                continue
-            fd = -1
-            try:
-                fd = os.open(name, o_flags, dir_fd=dir_fd)
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
+        scanned = 0
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                if scanned >= _MAX_PRESENCE_ENTRIES_SCANNED:
+                    break
+                scanned += 1
+                name = entry.name
+                if not name.endswith(".lock"):
                     continue
+                cid = sanitize_plain_text(name[:-5], 100)
+                if not cid:
+                    continue
+                fd = -1
                 try:
-                    # Test lock using non-blocking shared lock (LOCK_SH).
-                    # Running agy processes hold an exclusive write lock (LOCK_EX),
-                    # so LOCK_SH will fail with BlockingIOError if and only if agy holds it.
-                    # Multiple concurrent scanner processes (e.g. across multiple monitors)
-                    # can acquire LOCK_SH simultaneously without blocking each other.
-                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                    # Succeeded in acquiring shared lock: no active process holds it (stale file)
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except (BlockingIOError, PermissionError, OSError):
-                    # An exclusive lock is held! Verify against /proc/locks if available
-                    # to guard against any transient contention.
-                    if flocked_inodes is not None:
-                        if st.st_ino in flocked_inodes:
-                            active_ids.add(cid)
-                    else:
-                        active_ids.add(cid)
-            except Exception:
-                pass
-            finally:
-                if fd >= 0:
+                    fd = os.open(name, o_flags, dir_fd=dir_fd)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
                     try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                        # Test lock using non-blocking shared lock (LOCK_SH).
+                        # Running agy processes hold an exclusive write lock (LOCK_EX),
+                        # so LOCK_SH will fail with BlockingIOError if and only if agy holds it.
+                        # Multiple concurrent scanner processes (e.g. across multiple monitors)
+                        # can acquire LOCK_SH simultaneously without blocking each other.
+                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        # Succeeded in acquiring shared lock: no active process holds it (stale file)
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except (BlockingIOError, PermissionError, OSError):
+                        # An exclusive lock is held! Verify against /proc/locks if available
+                        # to guard against any transient contention.
+                        if flocked_inodes is not None:
+                            if st.st_ino in flocked_inodes:
+                                active_ids.add(cid)
+                        else:
+                            active_ids.add(cid)
+                except Exception:
+                    pass
+                finally:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
     finally:
         os.close(dir_fd)
     return active_ids
@@ -836,7 +871,7 @@ def _is_antigravity_process(pid: int) -> bool:
 
 
 def _fdinfo_holds_write_flock(pid: int, fd_name: str, target_ino: int) -> bool:
-    """Verify via /proc/<pid>/fdinfo/<fd> that this descriptor holds an active FLOCK WRITE lock on target_ino."""
+    """Verify via /proc/<pid>/fdinfo/<fd> that pid itself owns an active FLOCK WRITE lock on target_ino."""
     try:
         raw = _read_bounded_proc_bytes(f"/proc/{pid}/fdinfo/{fd_name}", _MAX_PROC_READ_BYTES)
     except OSError:
@@ -846,20 +881,39 @@ def _fdinfo_holds_write_flock(pid: int, fd_name: str, target_ino: int) -> bool:
         if not line.startswith("lock:"):
             continue
         parts = line.split()
-        # Format: lock: <idx>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> <start> <end>
+        # Format: lock: <idx>: FLOCK ADVISORY WRITE <owner_pid> <maj>:<min>:<ino> <start> <end>
         if len(parts) >= 7 and parts[2] == "FLOCK" and parts[4] == "WRITE":
             dev_ino = parts[6].split(":")
             if len(dev_ino) == 3:
                 try:
-                    if int(dev_ino[2], 10) == target_ino:
+                    owner_pid = int(parts[5], 10)
+                    if owner_pid == pid and int(dev_ino[2], 10) == target_ino:
                         return True
                 except ValueError:
                     continue
     return False
 
 
+def _pidfd_matches_pid(pidfd: int, expected_pid: int) -> bool:
+    """Confirm via /proc/self/fdinfo/<pidfd> that pidfd still refers to expected_pid."""
+    try:
+        raw = _read_bounded_proc_bytes(f"/proc/self/fdinfo/{pidfd}", _MAX_PROC_READ_BYTES)
+    except OSError:
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if line.startswith("Pid:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1], 10) == expected_pid
+                except ValueError:
+                    return False
+    return False
+
+
 def _process_holds_exact_lock(pid: int, target_stat: os.stat_result, resolved_lock_path: str) -> bool:
-    """Verify via /proc/<pid>/fd/* and fdinfo that pid holds an active FLOCK WRITE lock on the exact lock file."""
+    """Verify via /proc/<pid>/fd/* and fdinfo that pid owns an active FLOCK WRITE lock on the exact lock file."""
     fd_dir = f"/proc/{pid}/fd"
     try:
         fd_names = os.listdir(fd_dir)
@@ -883,7 +937,7 @@ def _process_holds_exact_lock(pid: int, target_stat: os.stat_result, resolved_lo
 
 
 def _verify_session_process(pid: int, target_stat: os.stat_result, resolved_lock_path: str, expected_uid: int) -> bool:
-    """Verify UID, exact open lock descriptor + FLOCK WRITE lock, and Antigravity process identity."""
+    """Verify UID, exact open lock descriptor + owned FLOCK WRITE lock, and Antigravity process identity."""
     if pid <= 1 or pid == os.getpid():
         return False
     try:
@@ -897,8 +951,39 @@ def _verify_session_process(pid: int, target_stat: os.stat_result, resolved_lock
     return _is_antigravity_process(pid)
 
 
+def _open_verified_session_pidfd(
+    pid: int,
+    target_stat: os.stat_result,
+    resolved_lock_path: str,
+    expected_uid: int,
+) -> int | None:
+    """Pin pid with pidfd_open, verify ownership/lock/identity while pinned, and return the pidfd."""
+    if pid <= 1 or pid == os.getpid():
+        return None
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        return None
+    pidfd = -1
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+        if not _verify_session_process(pid, target_stat, resolved_lock_path, expected_uid):
+            os.close(pidfd)
+            return None
+        # Confirm pidfd still points to the same live PID we just verified via /proc/<pid>
+        if not _pidfd_matches_pid(pidfd, pid):
+            os.close(pidfd)
+            return None
+        return pidfd
+    except OSError:
+        if pidfd >= 0:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+        return None
+
+
 def kill_session(cid: str, base_dir: Path) -> bool:
-    """Find the verified Antigravity process holding the exact presence lock and terminate it cleanly."""
+    """Find the verified Antigravity process owning the exact presence lock and terminate it via pidfd."""
     if not is_valid_conversation_id(cid):
         return False
 
@@ -912,6 +997,7 @@ def kill_session(cid: str, base_dir: Path) -> bool:
     lock_file = presence_path / lock_name
     o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     lock_fd = -1
+    verified_pidfds: list[int] = []
     try:
         try:
             lock_fd = os.open(lock_name, o_flags, dir_fd=presence_fd)
@@ -920,7 +1006,7 @@ def kill_session(cid: str, base_dir: Path) -> bool:
 
         target_stat = os.fstat(lock_fd)
         my_uid = os.getuid()
-        if not stat.S_ISREG(target_stat.st_mode) or target_stat.st_uid != my_uid:
+        if not stat.S_ISREG(target_stat.st_mode) or target_stat.st_uid != my_uid or target_stat.st_nlink != 1:
             return False
 
         presence_resolved = presence_path.resolve()
@@ -956,33 +1042,32 @@ def kill_session(cid: str, base_dir: Path) -> bool:
         except OSError:
             pass
 
-        verified_pids = {
-            p for p in candidate_pids
-            if _verify_session_process(p, target_stat, resolved_lock_path, my_uid)
-        }
+        for p in candidate_pids:
+            pfd = _open_verified_session_pidfd(p, target_stat, resolved_lock_path, my_uid)
+            if pfd is not None:
+                verified_pidfds.append(pfd)
 
-        # 2. Exact fallback scan across current user's /proc/<pid> entries if /proc/locks yielded no verified holder
-        if not verified_pids:
+        # 2. Exact fallback scan across current user's /proc/<pid> entries if /proc/locks yielded no verified owner
+        if not verified_pidfds:
             try:
-                proc_entries = os.listdir("/proc")
+                with os.scandir("/proc") as it:
+                    for entry in it:
+                        if not entry.name.isdigit():
+                            continue
+                        p = int(entry.name)
+                        if p <= 1 or p == os.getpid() or p in candidate_pids:
+                            continue
+                        pfd = _open_verified_session_pidfd(p, target_stat, resolved_lock_path, my_uid)
+                        if pfd is not None:
+                            verified_pidfds.append(pfd)
             except OSError:
-                proc_entries = []
-            for entry in proc_entries:
-                if not entry.isdigit():
-                    continue
-                p = int(entry)
-                if p <= 1 or p == os.getpid() or p in candidate_pids:
-                    continue
-                if _verify_session_process(p, target_stat, resolved_lock_path, my_uid):
-                    verified_pids.add(p)
+                pass
 
         killed_any = False
-        for pid in verified_pids:
+        for pfd in verified_pidfds:
             try:
-                # Re-verify lock holder right before signaling to narrow PID reuse window
-                if _verify_session_process(pid, target_stat, resolved_lock_path, my_uid):
-                    os.kill(pid, signal.SIGTERM)
-                    killed_any = True
+                signal.pidfd_send_signal(pfd, signal.SIGTERM)
+                killed_any = True
             except OSError:
                 pass
 
@@ -992,7 +1077,11 @@ def kill_session(cid: str, base_dir: Path) -> bool:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 try:
                     cur_st = os.lstat(lock_name, dir_fd=presence_fd)
-                    if cur_st.st_dev == target_stat.st_dev and cur_st.st_ino == target_stat.st_ino:
+                    if (
+                        cur_st.st_dev == target_stat.st_dev
+                        and cur_st.st_ino == target_stat.st_ino
+                        and cur_st.st_nlink == 1
+                    ):
                         os.unlink(lock_name, dir_fd=presence_fd)
                 finally:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -1001,6 +1090,11 @@ def kill_session(cid: str, base_dir: Path) -> bool:
 
         return killed_any
     finally:
+        for pfd in verified_pidfds:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
         if lock_fd >= 0:
             try:
                 os.close(lock_fd)
@@ -1102,28 +1196,42 @@ def parse_transcripts(
 
     cache_dirty = False
 
+    active_file_keys: set[str] = set()
     try:
-        transcript_files = [
-            p for p in brain_dir.glob("*/.system_generated/logs/transcript.jsonl")
-            if not p.is_symlink()
-        ]
-        transcript_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-        transcript_files = transcript_files[:_MAX_TRANSCRIPT_FILES]
-        active_file_keys = {str(p) for p in transcript_files}
+        # Stream brain_dir under a strict entry-inspection cap, keeping only the
+        # _MAX_TRANSCRIPT_FILES newest transcripts in a bounded min-heap.
+        transcript_heap: list[tuple[float, str, Path, os.stat_result]] = []
+        scanned_entries = 0
+        if not brain_dir.is_symlink():
+            with os.scandir(brain_dir) as it:
+                for entry in it:
+                    if scanned_entries >= _MAX_BRAIN_ENTRIES_SCANNED:
+                        break
+                    scanned_entries += 1
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        tpath = Path(entry.path) / ".system_generated" / "logs" / "transcript.jsonl"
+                        st = os.lstat(str(tpath))
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                            continue
+                        item = (st.st_mtime, entry.name, tpath, st)
+                        if len(transcript_heap) < _MAX_TRANSCRIPT_FILES:
+                            heapq.heappush(transcript_heap, item)
+                        elif item[0] > transcript_heap[0][0]:
+                            heapq.heapreplace(transcript_heap, item)
+                    except OSError:
+                        continue
+
+        transcript_entries = sorted(transcript_heap, key=lambda x: x[0], reverse=True)
+        active_file_keys = {str(item[2]) for item in transcript_entries}
 
         found_latest_model = False
 
-        for p in transcript_files:
-            conv_id = sanitize_plain_text(p.parent.parent.parent.name, 100)
+        for mtime, entry_name, p, st in transcript_entries:
+            conv_id = sanitize_plain_text(entry_name, 100)
             file_key = str(p)
-            try:
-                st = os.lstat(str(p))
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                mtime = st.st_mtime
-                size = st.st_size
-            except Exception:
-                continue
+            size = st.st_size
 
             cached_entry = cache.get(file_key)
             if (
@@ -1666,7 +1774,12 @@ def trigger_bg_quota_refresh(base_dir: Path, agy_bin: str) -> None:
     try:
         try:
             st = os.lstat(flag_file.name, dir_fd=dir_fd)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or st.st_nlink != 1
+            ):
                 return
             if now - st.st_mtime < 30:
                 return
@@ -1715,7 +1828,12 @@ def bg_refresh_quota(base_dir: Path) -> None:
             dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=False)
             try:
                 st = os.lstat(flag_file.name, dir_fd=dir_fd)
-                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not stat.S_ISLNK(st.st_mode)
+                    and st.st_uid == os.getuid()
+                    and st.st_nlink == 1
+                ):
                     os.unlink(flag_file.name, dir_fd=dir_fd)
             finally:
                 os.close(dir_fd)
@@ -1739,7 +1857,12 @@ def fetch_agy_usage_quota(base_dir: Path, force: bool = False) -> dict[str, Any]
             dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=True)
             try:
                 st = os.lstat(cache_path.name, dir_fd=dir_fd)
-                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not stat.S_ISLNK(st.st_mode)
+                    and st.st_uid == os.getuid()
+                    and st.st_nlink == 1
+                ):
                     age = time.time() - st.st_mtime
                 else:
                     age = -1.0
@@ -2085,7 +2208,13 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
             dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=True)
             try:
                 st = os.lstat(scan_cache_path.name, dir_fd=dir_fd)
-                cache_fresh = stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and (time.time() - st.st_mtime < 1.5)
+                cache_fresh = (
+                    stat.S_ISREG(st.st_mode)
+                    and not stat.S_ISLNK(st.st_mode)
+                    and st.st_uid == os.getuid()
+                    and st.st_nlink == 1
+                    and (time.time() - st.st_mtime < 1.5)
+                )
             finally:
                 os.close(dir_fd)
             if cache_fresh:
@@ -2177,13 +2306,32 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
     conv_dir = base_dir / "conversations"
     if conv_dir.exists() and not conv_dir.is_symlink():
         try:
-            db_files = [f for f in conv_dir.glob("*.db") if not f.is_symlink()]
-            db_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-            for db_file in db_files[:_MAX_CONVERSATION_DBS]:
+            db_heap: list[tuple[float, str, Path]] = []
+            scanned_dbs = 0
+            with os.scandir(conv_dir) as it:
+                for entry in it:
+                    if scanned_dbs >= _MAX_CONV_ENTRIES_SCANNED:
+                        break
+                    scanned_dbs += 1
+                    if not entry.name.endswith(".db"):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                        item = (st.st_mtime, entry.name, Path(entry.path))
+                        if len(db_heap) < _MAX_CONVERSATION_DBS:
+                            heapq.heappush(db_heap, item)
+                        elif item[0] > db_heap[0][0]:
+                            heapq.heapreplace(db_heap, item)
+                    except OSError:
+                        continue
+            for mtime, _entry_name, db_file in sorted(db_heap, key=lambda x: x[0], reverse=True):
                 cid = sanitize_plain_text(db_file.stem, 100)
                 if not cid:
                     continue
-                mtime = db_file.stat().st_mtime
                 step_count = 0
                 try:
                     with sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=0.2) as conn:
@@ -2433,7 +2581,12 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
             dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=False)
             try:
                 st = os.lstat(quota_cache_path.name, dir_fd=dir_fd)
-                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not stat.S_ISLNK(st.st_mode)
+                    and st.st_uid == os.getuid()
+                    and st.st_nlink == 1
+                ):
                     quota_mtime = st.st_mtime
                     quota_updated_at = dt.datetime.fromtimestamp(quota_mtime, tz=dt.timezone.utc).isoformat()
                     quota_updated_ms = int(quota_mtime * 1000)
@@ -2506,14 +2659,14 @@ scan_antigravity = scan
 
 
 def serialize_bounded_result(result: dict[str, Any], *, max_bytes: int = _MAX_EMITTED_JSON_BYTES) -> str:
-    """Serialize scanner/collector payload ensuring emitted UTF-8 size never exceeds max_bytes."""
+    """Serialize scanner/collector payload as ASCII JSON ensuring emitted size never exceeds max_bytes."""
     payload = dict(result)
-    pretty = json.dumps(payload, indent=2, ensure_ascii=False)
-    if len(pretty.encode("utf-8")) <= max_bytes:
+    pretty = json.dumps(payload, indent=2, ensure_ascii=True)
+    if len(pretty) <= max_bytes:
         return pretty
 
-    compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    if len(compact.encode("utf-8")) <= max_bytes:
+    compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    if len(compact) <= max_bytes:
         return compact
 
     # Progressively trim optional collections while preserving schema contract
@@ -2536,8 +2689,8 @@ def serialize_bounded_result(result: dict[str, Any], *, max_bytes: int = _MAX_EM
             payload[key] = val[:limit]
         elif isinstance(val, dict):
             payload[key] = dict(list(val.items())[:limit])
-        compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-        if len(compact.encode("utf-8")) <= max_bytes:
+        compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+        if len(compact) <= max_bytes:
             return compact
 
     # Final fallback: minimal valid record guaranteed within cap
@@ -2553,7 +2706,7 @@ def serialize_bounded_result(result: dict[str, Any], *, max_bytes: int = _MAX_EM
         "usageStatusText": "Output truncated to size limit",
         "authHelpText": "",
     }
-    return json.dumps(minimal, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(minimal, separators=(",", ":"), ensure_ascii=True)
 
 
 def main() -> None:
