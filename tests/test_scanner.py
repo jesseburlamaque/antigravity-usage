@@ -28,6 +28,17 @@ from antigravity_usage_scanner import (
     kill_session,
     is_valid_conversation_id,
     neutralize_markup,
+    ensure_private_dir,
+    tighten_existing_cache_files,
+    open_private_file,
+    write_private_json,
+    read_bounded_json,
+    iter_bounded_jsonl_lines,
+    trigger_bg_quota_refresh,
+    fetch_agy_usage_quota,
+    serialize_bounded_result,
+    _run_bounded_command,
+    _is_antigravity_identity,
 )
 
 
@@ -549,6 +560,197 @@ class TestAntigravityScanner(unittest.TestCase):
                 self.assertNotIn(">", details)
                 self.assertIn("Group", details)
                 self.assertIn("5-Hour", details)
+
+    def test_is_antigravity_identity(self):
+        self.assertTrue(_is_antigravity_identity("/home/u/.local/bin/agy", "agy", ["agy"]))
+        self.assertTrue(_is_antigravity_identity("/usr/bin/antigravity", "antigravity", ["antigravity", "--conversation", "abc"]))
+        self.assertTrue(_is_antigravity_identity("/usr/bin/node", "node", ["node", "/opt/antigravity/cli.js"]))
+        self.assertTrue(_is_antigravity_identity("/opt/antigravity/language_server_linux_x64", "language_server", ["language_server"]))
+        self.assertFalse(_is_antigravity_identity("/usr/bin/bash", "bash", ["bash", "-c", "sleep 10"]))
+        self.assertFalse(_is_antigravity_identity("/usr/bin/python3", "python3", ["python3", "work.py"]))
+        self.assertFalse(_is_antigravity_identity("/usr/bin/python3", "python3", ["python3", "/tmp/scripts/antigravity_usage_scanner.py"]))
+
+    def test_kill_session_verifies_exact_lock_and_process_identity(self):
+        import subprocess
+        from unittest.mock import patch
+
+        holder_code = (
+            "import fcntl, signal, sys, time\n"
+            "f = open(sys.argv[1], 'rb')\n"
+            "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "print('LOCKED', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_dir = Path(tmpdir) / "antigravity-cli"
+            presence_dir = base_dir / "presence"
+            presence_dir.mkdir(parents=True)
+            lock_file = presence_dir / "sess-real.lock"
+            lock_file.write_text("")
+
+            # Spawn an unrelated python3 process holding the exact lock file.
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder_code, str(lock_file)],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ready = proc.stdout.readline().strip()
+                self.assertEqual(ready, "LOCKED")
+
+                # 1. Must NOT signal unrelated (non-Antigravity) process even when holding the lock
+                self.assertFalse(kill_session("sess-real", base_dir))
+                self.assertIsNone(proc.poll(), "Unrelated process must not be signaled")
+
+                # 2. Must NOT signal a process holding a different file with the same partial path suffix
+                other_presence = Path(tmpdir) / "decoy" / "presence"
+                other_presence.mkdir(parents=True)
+                decoy_lock = other_presence / "sess-decoy.lock"
+                decoy_lock.write_text("")
+                real_decoy_target = presence_dir / "sess-decoy.lock"
+                real_decoy_target.write_text("")
+                decoy_proc = subprocess.Popen(
+                    [sys.executable, "-c", holder_code, str(decoy_lock)],
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    self.assertEqual(decoy_proc.stdout.readline().strip(), "LOCKED")
+                    with patch("antigravity_usage_scanner._is_antigravity_process", return_value=True):
+                        self.assertFalse(kill_session("sess-decoy", base_dir))
+                    self.assertIsNone(decoy_proc.poll(), "Process holding different file must not be signaled")
+                finally:
+                    decoy_proc.terminate()
+                    decoy_proc.wait(timeout=5)
+                    decoy_proc.stdout.close()
+
+                # 3. When process identity IS verified as Antigravity AND exact lock+fdinfo match, signal succeeds
+                with patch("antigravity_usage_scanner._is_antigravity_process", return_value=True):
+                    self.assertTrue(kill_session("sess-real", base_dir))
+                proc.wait(timeout=5)
+                self.assertNotEqual(proc.poll(), None)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+
+    def test_symlink_protection_on_cache_locks_and_flags(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            victim_dir = root / "victim_dir"
+            victim_dir.mkdir(mode=0o755)
+            os.chmod(victim_dir, 0o755)
+            victim_file = root / "victim.txt"
+            victim_file.write_text("important user content")
+            os.chmod(victim_file, 0o644)
+
+            # 1. Symlinked cache directory must be rejected without modifying victim_dir mode
+            base1 = root / "base1"
+            base1.mkdir()
+            (base1 / "cache").symlink_to(victim_dir)
+            with self.assertRaises(OSError):
+                ensure_private_dir(base1 / "cache")
+            self.assertEqual(stat.S_IMODE(victim_dir.stat().st_mode), 0o755)
+
+            # 2. Symlinked flag, lock, and cache files must never be truncated or chmodded
+            base2 = root / "base2"
+            cache2 = base2 / "cache"
+            cache2.mkdir(parents=True)
+            (cache2 / "quota_refresh.flag").symlink_to(victim_file)
+            (cache2 / "quota_notification.lock").symlink_to(victim_file)
+            (cache2 / "scanner_cache.json").symlink_to(victim_file)
+
+            tighten_existing_cache_files(cache2)
+            self.assertEqual(stat.S_IMODE(victim_file.stat().st_mode), 0o644)
+
+            with self.assertRaises(OSError):
+                open_private_file(cache2 / "quota_refresh.flag", os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+            self.assertEqual(victim_file.read_text(), "important user content")
+            self.assertEqual(stat.S_IMODE(victim_file.stat().st_mode), 0o644)
+
+            with self.assertRaises(OSError):
+                write_private_json(cache2 / "scanner_cache.json", {"evil": True})
+            self.assertEqual(victim_file.read_text(), "important user content")
+
+            with patch("subprocess.Popen") as mock_popen:
+                trigger_bg_quota_refresh(base2, "agy")
+                mock_popen.assert_not_called()
+            self.assertEqual(victim_file.read_text(), "important user content")
+
+            with patch("subprocess.run") as mock_run:
+                check_and_send_quota_notifications(
+                    base2,
+                    [{"name": "Gemini", "buckets": [{"id": "b1", "name": "5h", "remainingPercent": 1}]}],
+                    threshold_pct=15,
+                )
+                mock_run.assert_not_called()
+            self.assertEqual(stat.S_IMODE(victim_file.stat().st_mode), 0o644)
+            self.assertEqual(victim_file.read_text(), "important user content")
+
+    def test_bounded_jsonl_reads_skip_oversized_lines_and_cap_total_bytes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "transcript.jsonl"
+            small1 = json.dumps({"idx": 1})
+            huge = json.dumps({"idx": 2, "blob": "A" * 5000})
+            small2 = json.dumps({"idx": 3})
+            small3 = json.dumps({"idx": 4})
+            p.write_text(f"{small1}\n{huge}\n{small2}\n{small3}\n", encoding="utf-8")
+
+            # Oversized line is skipped without aborting subsequent lines within file cap
+            lines = list(iter_bounded_jsonl_lines(p, max_file_bytes=20000, max_line_bytes=512, max_lines=100))
+            parsed = [json.loads(line)["idx"] for line in lines]
+            self.assertEqual(parsed, [1, 3, 4])
+
+            # Strict max_file_bytes stops reading early
+            capped = list(iter_bounded_jsonl_lines(p, max_file_bytes=100, max_line_bytes=512, max_lines=100))
+            self.assertEqual([json.loads(line)["idx"] for line in capped], [1])
+
+    def test_run_bounded_command_enforces_stdout_cap(self):
+        # Within limit succeeds
+        rc, out, overflowed = _run_bounded_command(
+            [sys.executable, "-c", "print('hello-ok')"],
+            timeout=5,
+            max_stdout_bytes=1024,
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(overflowed)
+        self.assertEqual(out.strip(), "hello-ok")
+
+        # Exceeding byte limit aborts process and reports overflow
+        rc2, out2, overflowed2 = _run_bounded_command(
+            [sys.executable, "-c", "import sys; sys.stdout.write('X' * 100000); sys.stdout.flush()"],
+            timeout=5,
+            max_stdout_bytes=4096,
+        )
+        self.assertTrue(overflowed2)
+        self.assertEqual(out2, "")
+
+    def test_serialize_bounded_result_respects_byte_cap(self):
+        huge_result = {
+            "schemaVersion": 1,
+            "id": "antigravity",
+            "name": "Antigravity",
+            "ready": True,
+            "active": False,
+            "activeStatus": "Idle",
+            "hasActiveSession": False,
+            "hasLocalStats": True,
+            "recentSessions": [
+                {"conversationId": f"sess-{i}", "title": "T" * 150, "preview": "P" * 250}
+                for i in range(100)
+            ],
+            "modelList": [{"name": f"Model-{i}", "prompts": i} for i in range(100)],
+        }
+        serialized = serialize_bounded_result(huge_result, max_bytes=4096)
+        self.assertLessEqual(len(serialized.encode("utf-8")), 4096)
+        parsed = json.loads(serialized)
+        self.assertEqual(parsed["id"], "antigravity")
+        self.assertTrue(parsed["ready"])
 
 
 if __name__ == "__main__":

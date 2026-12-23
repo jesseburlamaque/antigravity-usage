@@ -5,6 +5,7 @@ import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -18,11 +19,11 @@ BarWidget {
   property bool refreshFlash: false
   property double nowMs: Date.now()
 
-  readonly property color foreground: (bar && bar.foreground) ? bar.foreground : (Color.foreground || "#D8DEE9")
-  readonly property color background: (Color.popups && Color.popups.background) ? Color.popups.background : "#1E1E2E"
-  readonly property color border: (Color.popups && Color.popups.border) ? Color.popups.border : "#313244"
-  readonly property color urgent: (bar && bar.urgent) ? bar.urgent : (Color.urgent || "#F38BA8")
-  readonly property color accent: (bar && bar.accent) ? bar.accent : (Color.accent || "#89B4FA")
+  readonly property color foreground: (bar && bar.foreground) ? bar.foreground : (Commons.Color.foreground || "#D8DEE9")
+  readonly property color background: (Commons.Color.popups && Commons.Color.popups.background) ? Commons.Color.popups.background : "#1E1E2E"
+  readonly property color border: (Commons.Color.popups && Commons.Color.popups.border) ? Commons.Color.popups.border : "#313244"
+  readonly property color urgent: (bar && bar.urgent) ? bar.urgent : (Commons.Color.urgent || "#F38BA8")
+  readonly property color accent: (bar && bar.accent) ? bar.accent : (Commons.Color.accent || "#89B4FA")
   readonly property color dim: Qt.darker(foreground, 1.45)
   readonly property color card: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.055)
   readonly property color cardHover: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.085)
@@ -348,7 +349,7 @@ BarWidget {
 
   readonly property bool isLightTheme: {
     var fg = root.foreground
-    var bg = (bar && bar.background) ? bar.background : (Color.background || root.background)
+    var bg = (bar && bar.background) ? bar.background : (Commons.Color.background || root.background)
     var fgLum = 0.299 * fg.r + 0.587 * fg.g + 0.114 * fg.b
     var bgLum = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b
     return bgLum > 0.5 || fgLum < 0.5

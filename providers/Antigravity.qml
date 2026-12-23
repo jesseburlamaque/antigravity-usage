@@ -70,6 +70,15 @@ Item {
     }
 
     property double refreshStartTime: 0
+    readonly property int maxScannerOutputChars: 524288
+    readonly property int maxScannerStderrChars: 8192
+    readonly property int scannerTimeoutMs: 25000
+    property var stdoutChunks: []
+    property int stdoutChars: 0
+    property bool stdoutOverflow: false
+    property var stderrChunks: []
+    property int stderrChars: 0
+    property bool scannerTimedOut: false
 
     Timer {
         id: minRefreshDurationTimer
@@ -78,25 +87,77 @@ Item {
         onTriggered: root.refreshing = false
     }
 
+    Timer {
+        id: scannerTimeoutTimer
+        interval: root.scannerTimeoutMs
+        repeat: false
+        onTriggered: {
+            if (scanner.running) {
+                root.scannerTimedOut = true
+                root.stdoutChunks = []
+                root.stdoutChars = 0
+                scanner.running = false
+                console.warn("antigravity-usage/scanner", "Scanner timed out after " + root.scannerTimeoutMs + "ms")
+            }
+        }
+    }
+
     Process {
         id: scanner
         running: false
         command: []
 
-        stdout: StdioCollector {
-            waitForEnd: true
-            onStreamFinished: root.applyUsage(text)
+        stdout: SplitParser {
+            splitMarker: "\n"
+            onRead: function(line) {
+                if (root.stdoutOverflow || root.scannerTimedOut)
+                    return
+                var chunk = String(line)
+                var nextLen = root.stdoutChars + chunk.length + 1
+                if (nextLen > root.maxScannerOutputChars) {
+                    root.stdoutOverflow = true
+                    root.stdoutChunks = []
+                    root.stdoutChars = 0
+                    scanner.running = false
+                    console.warn("antigravity-usage/scanner", "Scanner output exceeded " + root.maxScannerOutputChars + " chars; aborted")
+                    return
+                }
+                root.stdoutChunks.push(chunk)
+                root.stdoutChars = nextLen
+            }
         }
 
-        stderr: StdioCollector {
-            waitForEnd: true
-            onStreamFinished: function(text) {
-                if (text && text.trim() !== "")
-                    console.warn("antigravity-usage/scanner", text.trim())
+        stderr: SplitParser {
+            splitMarker: "\n"
+            onRead: function(line) {
+                if (root.stderrChars >= root.maxScannerStderrChars)
+                    return
+                var chunk = String(line)
+                var remaining = root.maxScannerStderrChars - root.stderrChars
+                if (chunk.length > remaining)
+                    chunk = chunk.substring(0, remaining)
+                root.stderrChunks.push(chunk)
+                root.stderrChars += chunk.length + 1
             }
         }
 
         onExited: function(exitCode, exitStatus) {
+            scannerTimeoutTimer.stop()
+            var output = (!root.stdoutOverflow && !root.scannerTimedOut) ? root.stdoutChunks.join("\n") : ""
+            var errText = root.stderrChunks.join("\n").trim()
+            var overflowed = root.stdoutOverflow
+            var timedOut = root.scannerTimedOut
+
+            root.stdoutChunks = []
+            root.stdoutChars = 0
+            root.stderrChunks = []
+            root.stderrChars = 0
+            root.stdoutOverflow = false
+            root.scannerTimedOut = false
+
+            if (errText !== "")
+                console.warn("antigravity-usage/scanner", errText)
+
             var elapsed = Date.now() - root.refreshStartTime
             if (elapsed < 800) {
                 minRefreshDurationTimer.interval = Math.max(50, 800 - elapsed)
@@ -105,17 +166,44 @@ Item {
                 root.refreshing = false
             }
 
-            if (exitCode !== 0 && !root.ready) {
+            if (overflowed) {
+                if (!root.ready) {
+                    root.usageStatusText = "Scanner output limit exceeded"
+                    root.authHelpText = "Scanner output exceeded the safety size limit."
+                }
+                return
+            }
+
+            if (timedOut) {
+                if (!root.ready) {
+                    root.usageStatusText = "Scanner timed out"
+                    root.authHelpText = "Usage refresh timed out."
+                }
+                return
+            }
+
+            if (exitCode === 0 && output.trim() !== "") {
+                root.applyUsage(output)
+            } else if (exitCode !== 0 && !root.ready) {
                 root.usageStatusText = "Scanner error (exit " + exitCode + ")"
                 root.authHelpText = "The usage scanner exited with an error. Check that python3 is installed."
             }
         }
     }
 
+    function boundedArray(value, maxItems) {
+        return Array.isArray(value) ? value.slice(0, maxItems) : []
+    }
+
     function applyUsage(content) {
         try {
-            var data = JSON.parse(String(content || "{}"))
-            if (!data.ready && data.schemaVersion === undefined)
+            var raw = String(content || "{}")
+            if (raw.length > root.maxScannerOutputChars) {
+                console.warn("antigravity-usage", "Refusing oversized scanner payload:", raw.length)
+                return
+            }
+            var data = JSON.parse(raw)
+            if (!data || typeof data !== "object" || (!data.ready && data.schemaVersion === undefined))
                 return
 
             root.ready = true
@@ -145,20 +233,20 @@ Item {
             root.totalOutputTokens = Math.max(0, Number(data.totalOutputTokens || 0))
             root.totalCacheReadTokens = Math.max(0, Number(data.totalCacheReadTokens || 0))
 
-            root.recentDays = data.recentDays || []
+            root.recentDays = root.boundedArray(data.recentDays, 7)
             root.totalPrompts = Math.max(0, Number(data.totalPrompts || 0))
             root.totalSessions = Math.max(0, Number(data.totalSessions || 0))
             root.totalSteps = Math.max(0, Number(data.totalSteps || 0))
 
-            root.activeSessions = data.activeSessions || []
-            root.recentSessions = data.recentSessions || []
+            root.activeSessions = root.boundedArray(data.activeSessions, 20)
+            root.recentSessions = root.boundedArray(data.recentSessions, 10)
             root.toolUsage = data.toolUsage || ({})
             root.modelUsage = data.modelUsage || ({})
-            root.modelList = data.modelList || []
-            root.limits = data.limits || []
-            root.quotaGroups = data.quotaGroups || []
-            root.tokenGroups = data.tokenGroups || []
-            root.recentWorkspaces = data.recentWorkspaces || []
+            root.modelList = root.boundedArray(data.modelList, 50)
+            root.limits = root.boundedArray(data.limits, 50)
+            root.quotaGroups = root.boundedArray(data.quotaGroups, 10)
+            root.tokenGroups = root.boundedArray(data.tokenGroups, 10)
+            root.recentWorkspaces = root.boundedArray(data.recentWorkspaces, 10)
 
             root.usageStatusText = data.usageStatusText || ""
             root.authHelpText = data.authHelpText || ""
@@ -178,6 +266,12 @@ Item {
             return
 
         minRefreshDurationTimer.stop()
+        root.stdoutChunks = []
+        root.stdoutChars = 0
+        root.stdoutOverflow = false
+        root.stderrChunks = []
+        root.stderrChars = 0
+        root.scannerTimedOut = false
         root.refreshStartTime = Date.now()
         root.refreshing = true
         var cmd = ["python3", root.scannerScriptPath]
@@ -192,6 +286,7 @@ Item {
         }
 
         scanner.command = cmd
+        scannerTimeoutTimer.restart()
         scanner.running = true
     }
 }

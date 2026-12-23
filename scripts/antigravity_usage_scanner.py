@@ -6,19 +6,43 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
-import glob
 import json
 import os
 import re
+import secrets
+import selectors
 import shutil
+import signal
 import sqlite3
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+
+_MAX_TRANSCRIPT_FILES = 500
+_MAX_TRANSCRIPT_FILE_BYTES = 32 * 1024 * 1024   # 32 MiB max bytes read per transcript
+_MAX_TRANSCRIPT_LINE_BYTES = 1 * 1024 * 1024    # 1 MiB max bytes per transcript JSONL line
+_MAX_TRANSCRIPT_LINES = 50_000                  # max lines processed per transcript
+_MAX_HISTORY_FILE_BYTES = 16 * 1024 * 1024      # 16 MiB max bytes read from history.jsonl
+_MAX_HISTORY_LINE_BYTES = 256 * 1024            # 256 KiB max bytes per history line
+_MAX_HISTORY_LINES = 100_000                    # max lines processed from history.jsonl
+_MAX_JSON_CACHE_BYTES = 8 * 1024 * 1024         # 8 MiB max bytes for local JSON cache/settings files
+_MAX_QUOTA_OUTPUT_BYTES = 512 * 1024            # 512 KiB max stdout captured from agy /usage
+_MAX_EMITTED_JSON_BYTES = 512 * 1024            # 512 KiB max JSON emitted by scanner
+_MAX_PROC_READ_BYTES = 8 * 1024                 # 8 KiB max read for /proc metadata files
+_MAX_ACTIVE_SESSIONS = 20
+_MAX_RECENT_SESSIONS = 10
+_MAX_MODELS = 50
+_MAX_QUOTA_GROUPS = 10
+_MAX_QUOTA_BUCKETS_PER_GROUP = 10
+_MAX_LIMITS = 50
+_MAX_TOOL_CALLS_PER_STEP = 200
+_MAX_CONVERSATION_DBS = 1000
+_MAX_SUMMARY_ROWS = 2000
 
 
 def default_base_dir() -> Path:
@@ -40,62 +64,364 @@ _PLUGIN_CACHE_FILES = (
 )
 
 
+def _open_private_dir_fd(path: Path, *, create: bool = True, enforce_mode: bool = True) -> int:
+    """Open a directory without following symlinks at the target, validating ownership and 0700 mode."""
+    # Reject a symlink at the target path (including dangling symlinks) before mkdir/open.
+    try:
+        lst = os.lstat(str(path))
+        if stat.S_ISLNK(lst.st_mode):
+            raise OSError(f"Refusing symlink directory: {path}")
+        if not stat.S_ISDIR(lst.st_mode):
+            raise NotADirectoryError(f"Expected directory: {path}")
+    except FileNotFoundError:
+        if not create:
+            raise
+        parent = path.parent
+        if parent != path:
+            try:
+                plst = os.lstat(str(parent))
+                if stat.S_ISLNK(plst.st_mode):
+                    raise OSError(f"Refusing symlink parent directory: {parent}")
+            except FileNotFoundError:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.mkdir(str(path), 0o700)
+        except FileExistsError:
+            pass
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(f"Not a directory: {path}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"Directory not owned by current user: {path}")
+        if enforce_mode and (stat.S_IMODE(st.st_mode) != 0o700):
+            os.fchmod(dir_fd, 0o700)
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
 def ensure_private_dir(path: Path) -> Path:
-    """Create directory if needed and enforce owner-only 0700 permissions on it."""
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    """Create directory if needed without following symlinks and enforce owner-only 0700 permissions."""
+    dir_fd = _open_private_dir_fd(path, create=True, enforce_mode=True)
+    os.close(dir_fd)
     return path
 
 
 def tighten_existing_cache_files(cache_dir: Path) -> None:
-    """Restrict permissions on plugin cache files previously created under looser umasks."""
-    for name in _PLUGIN_CACHE_FILES:
-        entry = cache_dir / name
-        try:
-            if entry.is_symlink() or not entry.is_file():
-                continue
-            if entry.stat().st_mode & 0o077:
-                os.chmod(entry, 0o600)
-        except OSError:
-            pass
+    """Restrict permissions on plugin cache files previously created under looser umasks without following symlinks."""
+    try:
+        dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=True)
+    except OSError:
+        return
+    try:
+        o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        my_uid = os.getuid()
+        for name in _PLUGIN_CACHE_FILES:
+            fd = -1
+            try:
+                fd = os.open(name, o_flags, dir_fd=dir_fd)
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == my_uid and (st.st_mode & 0o077):
+                    os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+    finally:
+        os.close(dir_fd)
 
 
 def open_private_file(path: Path, flags: int, mode: int = 0o600):
-    """Open or create a file with restrictive 0600 permissions regardless of umask."""
-    ensure_private_dir(path.parent)
-    fd = os.open(str(path), flags, mode)
+    """Open or create a regular file inside a validated 0700 directory without following symlinks."""
+    dir_fd = _open_private_dir_fd(path.parent, create=True, enforce_mode=True)
+    truncate = bool(flags & os.O_TRUNC)
+    safe_flags = (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
     try:
+        fd = os.open(path.name, safe_flags, mode, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular file: {path}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"File not owned by current user: {path}")
+        if truncate:
+            os.ftruncate(fd, 0)
         os.fchmod(fd, mode)
     except Exception:
-        os.close(fd)
-        raise
-    return os.fdopen(fd, "w", encoding="utf-8")
-
-
-def write_private_json(path: Path, payload: Any, *, indent: int | None = None) -> None:
-    """Atomically write JSON into a 0700 directory with 0600 file permissions."""
-    ensure_private_dir(path.parent)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_f:
-            tmp_path = tmp_f.name
-            os.fchmod(tmp_f.fileno(), 0o600)
-            json.dump(payload, tmp_f, indent=indent)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path:
+        if fd >= 0:
             try:
-                os.unlink(tmp_path)
+                os.close(fd)
             except OSError:
                 pass
         raise
+    finally:
+        os.close(dir_fd)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def read_bounded_json(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_JSON_CACHE_BYTES,
+    require_private_dir: bool = False,
+) -> Any:
+    """Read and parse a regular JSON file without following symlinks and with a strict byte cap."""
+    dir_fd = _open_private_dir_fd(path.parent, create=False, enforce_mode=require_private_dir)
+    o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    try:
+        fd = os.open(path.name, o_flags, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"JSON file exceeds max size ({max_bytes} bytes): {path}")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"JSON file exceeds max size ({max_bytes} bytes): {path}")
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def write_private_json(path: Path, payload: Any, *, indent: int | None = None) -> None:
+    """Atomically write JSON into a validated 0700 directory with 0600 file permissions, never following symlinks."""
+    dir_fd = _open_private_dir_fd(path.parent, create=True, enforce_mode=True)
+    tmp_name: str | None = None
+    try:
+        # Refuse if destination already exists as a symlink or non-regular file.
+        try:
+            dst_st = os.lstat(path.name, dir_fd=dir_fd)
+            if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode):
+                raise OSError(f"Refusing to overwrite symlink or non-regular file: {path}")
+        except FileNotFoundError:
+            pass
+
+        o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        for _ in range(16):
+            candidate = f".{path.name}.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(candidate, o_flags, 0o600, dir_fd=dir_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd < 0 or tmp_name is None:
+            raise OSError(f"Could not allocate temporary file in {path.parent}")
+
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                fd = -1
+                json.dump(payload, tmp_f, indent=indent)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+    except Exception:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
+def iter_bounded_jsonl_lines(
+    path: Path,
+    *,
+    max_file_bytes: int,
+    max_line_bytes: int,
+    max_lines: int,
+) -> Iterator[str]:
+    """Yield decoded non-empty lines from a regular JSONL file without following symlinks or exceeding caps."""
+    o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(str(path), o_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            bytes_read = 0
+            lines_seen = 0
+            while lines_seen < max_lines and bytes_read < max_file_bytes:
+                remaining = max_file_bytes - bytes_read
+                limit = min(max_line_bytes + 1, remaining + 1)
+                raw = f.readline(limit)
+                if not raw:
+                    break
+                bytes_read += len(raw)
+                lines_seen += 1
+
+                # Oversized line: drain remainder to next newline without retaining it in memory.
+                if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
+                    while bytes_read < max_file_bytes:
+                        drain = f.readline(min(65536, max_file_bytes - bytes_read))
+                        if not drain:
+                            break
+                        bytes_read += len(drain)
+                        if drain.endswith(b"\n"):
+                            break
+                    continue
+
+                if bytes_read > max_file_bytes and not raw.endswith(b"\n"):
+                    break
+
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    yield line
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _run_bounded_command(
+    cmd: list[str],
+    *,
+    timeout: float,
+    max_stdout_bytes: int = _MAX_QUOTA_OUTPUT_BYTES,
+) -> tuple[int, str, bool]:
+    """Execute a subprocess and capture stdout with strict byte and timeout caps.
+
+    Returns (returncode, stdout_text, overflowed).
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    try:
+        os.set_blocking(fd, False)
+    except OSError:
+        pass
+
+    chunks: list[bytes] = []
+    total_read = 0
+    overflowed = False
+    timed_out = False
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    sel = selectors.DefaultSelector()
+
+    try:
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = sel.select(timeout=min(0.25, remaining))
+            if not events:
+                if proc.poll() is not None:
+                    # Drain any remaining buffered bytes after exit.
+                    try:
+                        chunk = os.read(fd, min(16384, max_stdout_bytes + 1 - total_read))
+                    except BlockingIOError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_stdout_bytes:
+                        overflowed = True
+                        break
+                    chunks.append(chunk)
+                continue
+
+            try:
+                chunk = os.read(fd, min(16384, max_stdout_bytes + 1 - total_read))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_stdout_bytes:
+                overflowed = True
+                break
+            chunks.append(chunk)
+
+        if overflowed or timed_out:
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            return -1, "", overflowed
+
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+            return -1, "", False
+
+        return rc, b"".join(chunks).decode("utf-8", errors="replace"), False
+    finally:
+        try:
+            sel.unregister(fd)
+        except Exception:
+            pass
+        try:
+            sel.close()
+        except Exception:
+            pass
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def _read_bounded_proc_bytes(path: str, max_bytes: int = _MAX_PROC_READ_BYTES) -> bytes:
+    """Read up to max_bytes from a /proc file safely."""
+    o_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, o_flags)
+    try:
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            return f.read(max_bytes)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def date_string(value: dt.date) -> str:
@@ -176,16 +502,14 @@ def read_configured_model(base_dir: Path | None = None) -> str:
     """Read the user's default configured model from settings.json if available."""
     if base_dir:
         settings_file = base_dir / "settings.json"
-        if settings_file.exists():
-            try:
-                with open(settings_file, "r", encoding="utf-8", errors="replace") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        m = data.get("model")
-                        if m and isinstance(m, str) and m.strip():
-                            return sanitize_plain_text(m.strip(), 80)
-            except Exception:
-                pass
+        try:
+            data = read_bounded_json(settings_file, max_bytes=1024 * 1024, require_private_dir=False)
+            if isinstance(data, dict):
+                m = data.get("model")
+                if m and isinstance(m, str) and m.strip():
+                    return sanitize_plain_text(m.strip(), 80)
+        except Exception:
+            pass
     return "Gemini 3.8 Flash (High)"
 
 
@@ -260,37 +584,40 @@ def parse_history_file(history_path: Path, recent_dates: list[str]) -> tuple[dic
     recent_prompts: list[dict[str, Any]] = []
     workspace_counter: Counter = Counter()
 
-    if not history_path.exists():
+    if not history_path.exists() or history_path.is_symlink():
         return daily_prompts, total_prompts, recent_prompts, workspace_counter
 
     try:
-        with open(history_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
+        for line in iter_bounded_jsonl_lines(
+            history_path,
+            max_file_bytes=_MAX_HISTORY_FILE_BYTES,
+            max_line_bytes=_MAX_HISTORY_LINE_BYTES,
+            max_lines=_MAX_HISTORY_LINES,
+        ):
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
                     continue
-                try:
-                    entry = json.loads(line)
-                    total_prompts += 1
-                    ts = entry.get("timestamp")
-                    day = local_date_from_timestamp(ts)
-                    if day in daily_prompts:
-                        daily_prompts[day] += 1
-                    
-                    ws = sanitize_plain_text(entry.get("workspace") or "", 300)
-                    if ws:
-                        workspace_counter[ws] += 1
+                total_prompts += 1
+                ts = entry.get("timestamp")
+                day = local_date_from_timestamp(ts)
+                if day in daily_prompts:
+                    daily_prompts[day] += 1
 
-                    recent_prompts.append({
-                        "display": sanitize_plain_text(entry.get("display", ""), 200),
-                        "workspace": ws,
-                        "conversationId": sanitize_plain_text(entry.get("conversationId", ""), 100),
-                        "type": sanitize_plain_text(entry.get("type", "prompt"), 50),
-                        "timestamp": ts or 0,
-                        "date": day
-                    })
-                except Exception:
-                    continue
+                ws = sanitize_plain_text(entry.get("workspace") or "", 300)
+                if ws:
+                    workspace_counter[ws] += 1
+
+                recent_prompts.append({
+                    "display": sanitize_plain_text(entry.get("display", ""), 200),
+                    "workspace": ws,
+                    "conversationId": sanitize_plain_text(entry.get("conversationId", ""), 100),
+                    "type": sanitize_plain_text(entry.get("type", "prompt"), 50),
+                    "timestamp": ts or 0,
+                    "date": day
+                })
+            except Exception:
+                continue
     except Exception:
         pass
 
@@ -319,127 +646,367 @@ _STALE_LOCK_THRESHOLD_SECS = 48 * 3600  # 48 hours
 
 def prune_stale_locks(presence_dir: Path) -> None:
     """Remove lock files older than 48h that are not held by any process (housekeeping)."""
-    if not presence_dir.exists():
+    try:
+        dir_fd = _open_private_dir_fd(presence_dir, create=False, enforce_mode=False)
+    except OSError:
         return
     now = time.time()
-    for p in presence_dir.glob("*.lock"):
-        try:
-            if now - p.stat().st_mtime < _STALE_LOCK_THRESHOLD_SECS:
+    o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        for name in os.listdir(dir_fd):
+            if not name.endswith(".lock"):
                 continue
-            with open(p, "rb") as f:
+            fd = -1
+            try:
+                fd = os.open(name, o_flags, dir_fd=dir_fd)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if now - st.st_mtime < _STALE_LOCK_THRESHOLD_SECS:
+                    continue
                 try:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    p.unlink(missing_ok=True)
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        cur_st = os.lstat(name, dir_fd=dir_fd)
+                        if cur_st.st_dev == st.st_dev and cur_st.st_ino == st.st_ino:
+                            os.unlink(name, dir_fd=dir_fd)
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
                 except (BlockingIOError, OSError):
                     pass  # Still held — skip
-        except (FileNotFoundError, OSError):
-            pass
+            except (FileNotFoundError, OSError):
+                pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+    finally:
+        os.close(dir_fd)
 
 
 def parse_presence(presence_dir: Path) -> set[str]:
     """Return set of conversation IDs whose presence locks are actively held by running processes."""
-    active_ids = set()
-    if not presence_dir.exists():
+    active_ids: set[str] = set()
+    try:
+        dir_fd = _open_private_dir_fd(presence_dir, create=False, enforce_mode=False)
+    except OSError:
         return active_ids
 
     flocked_inodes = get_flocked_inodes()
-    for p in presence_dir.glob("*.lock"):
-        cid = sanitize_plain_text(p.stem, 100)
-        if not cid:
-            continue
-        try:
-            with open(p, "rb") as f:
+    o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        for name in os.listdir(dir_fd):
+            if not name.endswith(".lock"):
+                continue
+            cid = sanitize_plain_text(name[:-5], 100)
+            if not cid:
+                continue
+            fd = -1
+            try:
+                fd = os.open(name, o_flags, dir_fd=dir_fd)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
                 try:
                     # Test lock using non-blocking shared lock (LOCK_SH).
                     # Running agy processes hold an exclusive write lock (LOCK_EX),
                     # so LOCK_SH will fail with BlockingIOError if and only if agy holds it.
                     # Multiple concurrent scanner processes (e.g. across multiple monitors)
                     # can acquire LOCK_SH simultaneously without blocking each other.
-                    fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     # Succeeded in acquiring shared lock: no active process holds it (stale file)
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                 except (BlockingIOError, PermissionError, OSError):
                     # An exclusive lock is held! Verify against /proc/locks if available
                     # to guard against any transient contention.
                     if flocked_inodes is not None:
-                        try:
-                            if p.stat().st_ino in flocked_inodes:
-                                active_ids.add(cid)
-                        except Exception:
+                        if st.st_ino in flocked_inodes:
                             active_ids.add(cid)
                     else:
                         active_ids.add(cid)
-        except Exception:
-            pass
+            except Exception:
+                pass
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+    finally:
+        os.close(dir_fd)
     return active_ids
 
 
-def kill_session(cid: str, base_dir: Path) -> bool:
-    """Find process holding lock for conversationId and terminate it cleanly."""
-    import signal
-    if not is_valid_conversation_id(cid):
+_ANTIGRAVITY_EXE_NAMES = frozenset({
+    "agy",
+    "antigravity",
+    "antigravity-cli",
+    "antigravity_cli",
+})
+_RUNTIME_EXE_NAMES = frozenset({
+    "node",
+    "nodejs",
+    "electron",
+    "bun",
+    "deno",
+    "python",
+    "python3",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+})
+_SELF_SCRIPT_MARKERS = (
+    "antigravity_usage_scanner",
+    "omarchy-agent-usage-antigravity",
+)
+
+
+def _normalize_proc_name(value: str) -> str:
+    cleaned = value.strip()
+    if cleaned.endswith(" (deleted)"):
+        cleaned = cleaned[:-10].strip()
+    return Path(cleaned).name.lower() if cleaned else ""
+
+
+def _is_antigravity_identity(exe_path: str, comm: str, argv: list[str]) -> bool:
+    """Return True if process exe/comm/argv unambiguously identify an Antigravity session process."""
+    joined_args = " ".join(argv).lower()
+    if any(marker in joined_args for marker in _SELF_SCRIPT_MARKERS):
         return False
-    presence_dir = (base_dir / "presence").resolve()
-    lock_file = base_dir / "presence" / f"{cid}.lock"
-    if lock_file.is_symlink():
+
+    exe_clean = exe_path.strip()
+    if exe_clean.endswith(" (deleted)"):
+        exe_clean = exe_clean[:-10].strip()
+    exe_name = _normalize_proc_name(exe_clean)
+    comm_name = comm.strip().lower()
+    argv0_name = _normalize_proc_name(argv[0]) if argv else ""
+
+    for name in (exe_name, comm_name, argv0_name):
+        if not name:
+            continue
+        if name in _ANTIGRAVITY_EXE_NAMES or name.startswith("antigravity") or name.startswith("agy-"):
+            return True
+
+    exe_lower = exe_clean.lower()
+    if "/antigravity" in exe_lower or "antigravity-cli" in exe_lower:
+        return True
+
+    # Wrapper/runtime executables (e.g., node/electron/shell invoking agy or antigravity)
+    if exe_name in _RUNTIME_EXE_NAMES or exe_name.startswith("python3."):
+        for arg in argv[1:6]:
+            if not arg or arg.startswith("-"):
+                continue
+            arg_lower = arg.lower()
+            arg_base = _normalize_proc_name(arg)
+            if (
+                arg_base in _ANTIGRAVITY_EXE_NAMES
+                or arg_base.startswith("antigravity")
+                or "/antigravity" in arg_lower
+                or "antigravity-cli" in arg_lower
+            ):
+                return True
+            break
+
+    return False
+
+
+def _is_antigravity_process(pid: int) -> bool:
+    """Verify via /proc/<pid> that the process is an Antigravity session process."""
+    exe_path = ""
+    comm = ""
+    argv: list[str] = []
+    try:
+        exe_path = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        pass
+    try:
+        comm = _read_bounded_proc_bytes(f"/proc/{pid}/comm", 256).decode("utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    try:
+        raw_cmd = _read_bounded_proc_bytes(f"/proc/{pid}/cmdline", _MAX_PROC_READ_BYTES)
+        if raw_cmd:
+            argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+    except OSError:
+        pass
+    return _is_antigravity_identity(exe_path, comm, argv)
+
+
+def _fdinfo_holds_write_flock(pid: int, fd_name: str, target_ino: int) -> bool:
+    """Verify via /proc/<pid>/fdinfo/<fd> that this descriptor holds an active FLOCK WRITE lock on target_ino."""
+    try:
+        raw = _read_bounded_proc_bytes(f"/proc/{pid}/fdinfo/{fd_name}", _MAX_PROC_READ_BYTES)
+    except OSError:
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        if not line.startswith("lock:"):
+            continue
+        parts = line.split()
+        # Format: lock: <idx>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> <start> <end>
+        if len(parts) >= 7 and parts[2] == "FLOCK" and parts[4] == "WRITE":
+            dev_ino = parts[6].split(":")
+            if len(dev_ino) == 3:
+                try:
+                    if int(dev_ino[2], 10) == target_ino:
+                        return True
+                except ValueError:
+                    continue
+    return False
+
+
+def _process_holds_exact_lock(pid: int, target_stat: os.stat_result, resolved_lock_path: str) -> bool:
+    """Verify via /proc/<pid>/fd/* and fdinfo that pid holds an active FLOCK WRITE lock on the exact lock file."""
+    fd_dir = f"/proc/{pid}/fd"
+    try:
+        fd_names = os.listdir(fd_dir)
+    except OSError:
+        return False
+
+    for fd_name in fd_names:
+        fd_path = f"{fd_dir}/{fd_name}"
+        try:
+            fd_stat = os.stat(fd_path)
+            if fd_stat.st_dev != target_stat.st_dev or fd_stat.st_ino != target_stat.st_ino:
+                continue
+            target = os.readlink(fd_path)
+            if target != resolved_lock_path:
+                continue
+            if _fdinfo_holds_write_flock(pid, fd_name, target_stat.st_ino):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _verify_session_process(pid: int, target_stat: os.stat_result, resolved_lock_path: str, expected_uid: int) -> bool:
+    """Verify UID, exact open lock descriptor + FLOCK WRITE lock, and Antigravity process identity."""
+    if pid <= 1 or pid == os.getpid():
         return False
     try:
-        if lock_file.resolve().parent != presence_dir:
+        proc_st = os.stat(f"/proc/{pid}")
+        if proc_st.st_uid != expected_uid:
             return False
     except OSError:
         return False
-    pids = set()
+    if not _process_holds_exact_lock(pid, target_stat, resolved_lock_path):
+        return False
+    return _is_antigravity_process(pid)
 
-    # 1. Fast O(1) PID resolution from /proc/locks by inode
-    if lock_file.exists():
+
+def kill_session(cid: str, base_dir: Path) -> bool:
+    """Find the verified Antigravity process holding the exact presence lock and terminate it cleanly."""
+    if not is_valid_conversation_id(cid):
+        return False
+
+    presence_path = base_dir / "presence"
+    try:
+        presence_fd = _open_private_dir_fd(presence_path, create=False, enforce_mode=False)
+    except OSError:
+        return False
+
+    lock_name = f"{cid}.lock"
+    lock_file = presence_path / lock_name
+    o_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    lock_fd = -1
+    try:
         try:
-            target_ino = lock_file.stat().st_ino
-            with open("/proc/locks", "r") as f:
+            lock_fd = os.open(lock_name, o_flags, dir_fd=presence_fd)
+        except OSError:
+            return False
+
+        target_stat = os.fstat(lock_fd)
+        my_uid = os.getuid()
+        if not stat.S_ISREG(target_stat.st_mode) or target_stat.st_uid != my_uid:
+            return False
+
+        presence_resolved = presence_path.resolve()
+        resolved_lock_path = str(lock_file.resolve())
+        if Path(resolved_lock_path).parent != presence_resolved:
+            return False
+
+        # Only proceed if an exclusive lock is genuinely held right now.
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            return False
+        except (BlockingIOError, PermissionError, OSError):
+            pass
+
+        candidate_pids: set[int] = set()
+
+        # 1. Fast candidate pre-filter from /proc/locks (FLOCK WRITE on matching inode)
+        try:
+            with open("/proc/locks", "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     parts = line.split()
-                    if len(parts) >= 6 and parts[1] == "FLOCK":
+                    if len(parts) >= 6 and parts[1] == "FLOCK" and parts[3] == "WRITE":
                         dev_ino = parts[5].split(":")
-                        if len(dev_ino) == 3 and int(dev_ino[2]) == target_ino:
-                            p = int(parts[4])
-                            if p != os.getpid():
-                                pids.add(p)
-        except Exception:
+                        if len(dev_ino) == 3:
+                            try:
+                                if int(dev_ino[2], 10) == target_stat.st_ino:
+                                    p = int(parts[4])
+                                    if p > 1 and p != os.getpid():
+                                        candidate_pids.add(p)
+                            except ValueError:
+                                continue
+        except OSError:
             pass
 
-    # 2. Fallback to /proc/*/fd/* scan if /proc/locks did not yield PIDs
-    if not pids:
-        target_lock = f"presence/{cid}.lock"
-        for fd_path in glob.glob("/proc/[0-9]*/fd/*"):
+        verified_pids = {
+            p for p in candidate_pids
+            if _verify_session_process(p, target_stat, resolved_lock_path, my_uid)
+        }
+
+        # 2. Exact fallback scan across current user's /proc/<pid> entries if /proc/locks yielded no verified holder
+        if not verified_pids:
             try:
-                target = os.readlink(fd_path)
-                if target_lock in target:
-                    p = int(fd_path.split("/")[2])
-                    if p != os.getpid():
-                        pids.add(p)
-            except Exception:
+                proc_entries = os.listdir("/proc")
+            except OSError:
+                proc_entries = []
+            for entry in proc_entries:
+                if not entry.isdigit():
+                    continue
+                p = int(entry)
+                if p <= 1 or p == os.getpid() or p in candidate_pids:
+                    continue
+                if _verify_session_process(p, target_stat, resolved_lock_path, my_uid):
+                    verified_pids.add(p)
+
+        killed_any = False
+        for pid in verified_pids:
+            try:
+                # Re-verify lock holder right before signaling to narrow PID reuse window
+                if _verify_session_process(pid, target_stat, resolved_lock_path, my_uid):
+                    os.kill(pid, signal.SIGTERM)
+                    killed_any = True
+            except OSError:
                 pass
 
-    killed_any = False
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            killed_any = True
-        except Exception:
-            pass
+        # Clean up lock file only if we can acquire exclusive lock and the same file is still in place
+        if killed_any:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    cur_st = os.lstat(lock_name, dir_fd=presence_fd)
+                    if cur_st.st_dev == target_stat.st_dev and cur_st.st_ino == target_stat.st_ino:
+                        os.unlink(lock_name, dir_fd=presence_fd)
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
 
-    # Clean up lock file if now released
-    lock_file = base_dir / "presence" / f"{cid}.lock"
-    if lock_file.exists():
-        try:
-            with open(lock_file, "rb") as f:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-            lock_file.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    return killed_any
+        return killed_any
+    finally:
+        if lock_fd >= 0:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        os.close(presence_fd)
 
 
 def check_session_working(cid: str, base_dir: Path) -> bool:
@@ -457,26 +1024,37 @@ def check_session_working(cid: str, base_dir: Path) -> bool:
         except Exception:
             pass
 
-    # 2. Check transcript.jsonl tail
+    # 2. Check transcript.jsonl tail (bounded to last 4 KiB without following symlinks)
     tpath = base_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
-    if tpath.exists():
+    if tpath.exists() and not tpath.is_symlink():
+        fd = -1
         try:
-            with open(tpath, "rb") as f:
-                f.seek(max(0, tpath.stat().st_size - 4096))
-                lines = f.readlines()
-                if lines:
-                    last_line = lines[-1].decode("utf-8", errors="replace").strip()
-                    if not last_line and len(lines) > 1:
-                        last_line = lines[-2].decode("utf-8", errors="replace").strip()
-                    if last_line:
-                        data = json.loads(last_line)
-                        step_type = data.get("type", "")
-                        if step_type in ("USER_INPUT", "GENERIC"):
-                            return True
-                        if step_type == "PLANNER_RESPONSE" and data.get("tool_calls"):
-                            return True
+            fd = os.open(str(tpath), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    f.seek(max(0, st.st_size - 4096))
+                    lines = f.read(4096).splitlines()
+                    if lines:
+                        last_line = lines[-1].decode("utf-8", errors="replace").strip()
+                        if not last_line and len(lines) > 1:
+                            last_line = lines[-2].decode("utf-8", errors="replace").strip()
+                        if last_line:
+                            data = json.loads(last_line)
+                            step_type = data.get("type", "")
+                            if step_type in ("USER_INPUT", "GENERIC"):
+                                return True
+                            if step_type == "PLANNER_RESPONSE" and data.get("tool_calls"):
+                                return True
         except Exception:
             pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     return False
 
@@ -514,20 +1092,24 @@ def parse_transcripts(
     # Load incremental transcript stats cache
     cache_file = (base_dir / "cache" / "transcript_stats_cache.json") if base_dir else None
     cache: dict[str, Any] = {}
-    if cache_file and cache_file.exists():
+    if cache_file:
         try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    cache = loaded
+            loaded = read_bounded_json(cache_file, max_bytes=_MAX_JSON_CACHE_BYTES, require_private_dir=True)
+            if isinstance(loaded, dict):
+                cache = loaded
         except Exception:
             cache = {}
 
     cache_dirty = False
 
     try:
-        transcript_files = list(brain_dir.glob("*/.system_generated/logs/transcript.jsonl"))
+        transcript_files = [
+            p for p in brain_dir.glob("*/.system_generated/logs/transcript.jsonl")
+            if not p.is_symlink()
+        ]
         transcript_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+        transcript_files = transcript_files[:_MAX_TRANSCRIPT_FILES]
+        active_file_keys = {str(p) for p in transcript_files}
 
         found_latest_model = False
 
@@ -535,7 +1117,9 @@ def parse_transcripts(
             conv_id = sanitize_plain_text(p.parent.parent.parent.name, 100)
             file_key = str(p)
             try:
-                st = p.stat()
+                st = os.lstat(str(p))
+                if not stat.S_ISREG(st.st_mode):
+                    continue
                 mtime = st.st_mtime
                 size = st.st_size
             except Exception:
@@ -574,73 +1158,81 @@ def parse_transcripts(
                 model_day_map: dict[tuple[str, str], dict[str, Any]] = {}
 
                 try:
-                    with open(p, "r", encoding="utf-8", errors="replace") as f:
-                        for line in f:
-                            line = line.strip()
-                            if not line:
+                    for line in iter_bounded_jsonl_lines(
+                        p,
+                        max_file_bytes=_MAX_TRANSCRIPT_FILE_BYTES,
+                        max_line_bytes=_MAX_TRANSCRIPT_LINE_BYTES,
+                        max_lines=_MAX_TRANSCRIPT_LINES,
+                    ):
+                        try:
+                            step = json.loads(line)
+                            if not isinstance(step, dict):
                                 continue
-                            try:
-                                step = json.loads(line)
-                            except Exception:
-                                continue
+                        except Exception:
+                            continue
 
-                            content = step.get("content") or ""
-                            created_at = step.get("created_at") or ""
-                            step_day = local_date_from_timestamp(created_at)
+                        content = step.get("content") or ""
+                        if not isinstance(content, str):
+                            content = ""
+                        created_at = step.get("created_at") or ""
+                        step_day = local_date_from_timestamp(created_at)
 
-                            # Model detection
-                            if "Model Selection" in content:
-                                match = re.search(r"Model Selection` from .*? to (.+?)\.\s*(?:No need|$)", content)
-                                if match:
-                                    m = sanitize_plain_text(match.group(1).strip().replace("`", ""), 80)
-                                    if m and len(m) < 60 and not m.lower().startswith("comment"):
-                                        current_model = m
-                                        if entry_latest_model == default_model:
-                                            entry_latest_model = m
+                        # Model detection
+                        if "Model Selection" in content:
+                            match = re.search(r"Model Selection` from .*? to (.+?)\.\s*(?:No need|$)", content)
+                            if match:
+                                m = sanitize_plain_text(match.group(1).strip().replace("`", ""), 80)
+                                if m and len(m) < 60 and not m.lower().startswith("comment"):
+                                    current_model = m
+                                    if entry_latest_model == default_model:
+                                        entry_latest_model = m
 
-                            in_tok = max(0, int(step.get("input_tokens") or step.get("inputTokens") or 0))
-                            out_tok = max(0, int(step.get("output_tokens") or step.get("outputTokens") or 0))
-                            cache_read_tok = max(0, int(step.get("cache_read_tokens") or step.get("cacheReadInputTokens") or step.get("cacheReadTokens") or 0))
-                            cache_create_tok = max(0, int(step.get("cache_creation_tokens") or step.get("cacheCreationInputTokens") or 0))
-                            step_tok = in_tok + out_tok + cache_read_tok + cache_create_tok
-                            is_prompt = step.get("type") == "USER_INPUT"
+                        in_tok = max(0, int(step.get("input_tokens") or step.get("inputTokens") or 0))
+                        out_tok = max(0, int(step.get("output_tokens") or step.get("outputTokens") or 0))
+                        cache_read_tok = max(0, int(step.get("cache_read_tokens") or step.get("cacheReadInputTokens") or step.get("cacheReadTokens") or 0))
+                        cache_create_tok = max(0, int(step.get("cache_creation_tokens") or step.get("cacheCreationInputTokens") or 0))
+                        step_tok = in_tok + out_tok + cache_read_tok + cache_create_tok
+                        is_prompt = step.get("type") == "USER_INPUT"
 
-                            session_totals["steps"] += 1
-                            session_totals["tokens"] += step_tok
-                            session_totals["inputTokens"] += in_tok
-                            session_totals["outputTokens"] += out_tok
-                            session_totals["cacheReadTokens"] += cache_read_tok
-                            if is_prompt:
-                                session_totals["prompts"] += 1
+                        session_totals["steps"] += 1
+                        session_totals["tokens"] += step_tok
+                        session_totals["inputTokens"] += in_tok
+                        session_totals["outputTokens"] += out_tok
+                        session_totals["cacheReadTokens"] += cache_read_tok
+                        if is_prompt:
+                            session_totals["prompts"] += 1
 
-                            key = (current_model, step_day)
-                            if key not in model_day_map:
-                                model_day_map[key] = {
-                                    "model": current_model,
-                                    "day": step_day,
-                                    "steps": 0,
-                                    "prompts": 0,
-                                    "inputTokens": 0,
-                                    "outputTokens": 0,
-                                    "cacheReadTokens": 0,
-                                    "cacheCreationTokens": 0,
-                                    "tokens": 0,
-                                }
-                            rec = model_day_map[key]
-                            rec["steps"] += 1
-                            if is_prompt:
-                                rec["prompts"] += 1
-                            rec["inputTokens"] += in_tok
-                            rec["outputTokens"] += out_tok
-                            rec["cacheReadTokens"] += cache_read_tok
-                            rec["cacheCreationTokens"] += cache_create_tok
-                            rec["tokens"] += step_tok
+                        key = (current_model, step_day)
+                        if key not in model_day_map:
+                            model_day_map[key] = {
+                                "model": current_model,
+                                "day": step_day,
+                                "steps": 0,
+                                "prompts": 0,
+                                "inputTokens": 0,
+                                "outputTokens": 0,
+                                "cacheReadTokens": 0,
+                                "cacheCreationTokens": 0,
+                                "tokens": 0,
+                            }
+                        rec = model_day_map[key]
+                        rec["steps"] += 1
+                        if is_prompt:
+                            rec["prompts"] += 1
+                        rec["inputTokens"] += in_tok
+                        rec["outputTokens"] += out_tok
+                        rec["cacheReadTokens"] += cache_read_tok
+                        rec["cacheCreationTokens"] += cache_create_tok
+                        rec["tokens"] += step_tok
 
-                            # Tool call detection
-                            for tc in step.get("tool_calls", []):
+                        # Tool call detection
+                        tool_calls = step.get("tool_calls")
+                        if isinstance(tool_calls, list):
+                            for tc in tool_calls[:_MAX_TOOL_CALLS_PER_STEP]:
                                 fn_name = ""
                                 if isinstance(tc, dict):
-                                    fn_name = tc.get("function", {}).get("name") or tc.get("name") or ""
+                                    fn_obj = tc.get("function")
+                                    fn_name = (fn_obj.get("name") if isinstance(fn_obj, dict) else "") or tc.get("name") or ""
                                 fn_name = sanitize_plain_text(fn_name, 80)
                                 if fn_name:
                                     entry_tools_counter[fn_name] += 1
@@ -755,20 +1347,34 @@ def parse_transcripts(
     except Exception:
         pass
 
-    # Save cache if updated
+    # Prune stale transcript cache entries and save if updated
+    if cache_file:
+        try:
+            stale_keys = [k for k in cache if k not in active_file_keys]
+            if stale_keys:
+                for k in stale_keys:
+                    cache.pop(k, None)
+                cache_dirty = True
+        except NameError:
+            pass
     if cache_dirty and cache_file:
         try:
             write_private_json(cache_file, cache)
         except Exception:
             pass
 
-    # Convert sets to counts and sort models
+    # Convert sets to counts and sort models (capped to _MAX_MODELS)
     formatted_models: dict[str, dict[str, Any]] = {}
     model_list: list[dict[str, Any]] = []
     total_model_prompts = sum(d["prompts"] for d in models_stats.values()) or 1
     total_model_tokens = sum(d["totalTokens"] for d in models_stats.values()) or 1
 
-    for m, data in sorted(models_stats.items(), key=lambda item: (item[1]["totalTokens"], item[1]["prompts"] + item[1]["steps"]), reverse=True):
+    sorted_models = sorted(
+        models_stats.items(),
+        key=lambda item: (item[1]["totalTokens"], item[1]["prompts"] + item[1]["steps"]),
+        reverse=True,
+    )[:_MAX_MODELS]
+    for m, data in sorted_models:
         clean_model_name = sanitize_plain_text(m, 80)
         p_count = data["prompts"]
         s_count = data["steps"]
@@ -972,11 +1578,18 @@ def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> 
     """Record timestamped snapshot of quota fractions and calculate hourly burn rates per bucket."""
     now = time.time()
     snapshots_path = base_dir / "cache" / "quota_snapshots.json"
-    ensure_private_dir(snapshots_path.parent)
+    try:
+        ensure_private_dir(snapshots_path.parent)
+    except OSError:
+        return {}
 
     current_snapshot = {}
-    for g in raw_groups:
-        for b in g.get("buckets", []):
+    for g in raw_groups[:_MAX_QUOTA_GROUPS]:
+        if not isinstance(g, dict):
+            continue
+        for b in (g.get("buckets") or [])[:_MAX_QUOTA_BUCKETS_PER_GROUP]:
+            if not isinstance(b, dict):
+                continue
             b_id = sanitize_plain_text(b.get("id", ""), 50)
             if b_id:
                 rem_frac = float(b.get("remaining_fraction", 1.0))
@@ -986,16 +1599,14 @@ def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> 
         return {}
 
     snapshots = []
-    if snapshots_path.exists():
-        try:
-            with open(snapshots_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    # Retain snapshots from the last 48 hours
-                    cutoff = now - 48 * 3600
-                    snapshots = [s for s in data if isinstance(s, dict) and s.get("timestamp", 0) > cutoff]
-        except Exception:
-            snapshots = []
+    try:
+        data = read_bounded_json(snapshots_path, max_bytes=_MAX_JSON_CACHE_BYTES, require_private_dir=True)
+        if isinstance(data, list):
+            # Retain snapshots from the last 48 hours
+            cutoff = now - 48 * 3600
+            snapshots = [s for s in data if isinstance(s, dict) and s.get("timestamp", 0) > cutoff]
+    except Exception:
+        snapshots = []
 
     # If the last snapshot is very recent (< 60s), update it in place; otherwise append
     if snapshots and (now - snapshots[-1].get("timestamp", 0) < 60):
@@ -1045,14 +1656,24 @@ def update_quota_snapshots(base_dir: Path, raw_groups: list[dict[str, Any]]) -> 
 
 def trigger_bg_quota_refresh(base_dir: Path, agy_bin: str) -> None:
     """Launch detached background process to refresh quota cache without stalling scans."""
-    flag_file = base_dir / "cache" / "quota_refresh.flag"
+    cache_dir = base_dir / "cache"
+    flag_file = cache_dir / "quota_refresh.flag"
     now = time.time()
-    if flag_file.exists():
+    try:
+        dir_fd = _open_private_dir_fd(cache_dir, create=True, enforce_mode=True)
+    except OSError:
+        return
+    try:
         try:
-            if now - flag_file.stat().st_mtime < 30:
+            st = os.lstat(flag_file.name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 return
-        except Exception:
+            if now - st.st_mtime < 30:
+                return
+        except FileNotFoundError:
             pass
+    finally:
+        os.close(dir_fd)
 
     try:
         with open_private_file(flag_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC):
@@ -1070,48 +1691,63 @@ def trigger_bg_quota_refresh(base_dir: Path, agy_bin: str) -> None:
 
 def bg_refresh_quota(base_dir: Path) -> None:
     """Worker function executed in background to fetch quota and update snapshots."""
-    cache_path = base_dir / "cache" / "quota_usage_cache.json"
-    flag_file = base_dir / "cache" / "quota_refresh.flag"
+    cache_dir = base_dir / "cache"
+    cache_path = cache_dir / "quota_usage_cache.json"
+    flag_file = cache_dir / "quota_refresh.flag"
     agy_bin = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
     try:
-        res = subprocess.run(
+        rc, stdout, overflowed = _run_bounded_command(
             [agy_bin, "-p", "/usage", "--output-format", "json"],
-            capture_output=True,
-            text=True,
-            timeout=15
+            timeout=15,
+            max_stdout_bytes=_MAX_QUOTA_OUTPUT_BYTES,
         )
-        if res.returncode == 0 and res.stdout.strip():
-            payload = json.loads(res.stdout)
-            cmd_data = payload.get("command", {}).get("data", {})
-            if isinstance(cmd_data, dict) and "groups" in cmd_data and len(cmd_data["groups"]) > 0:
-                write_private_json(cache_path, cmd_data)
-                update_quota_snapshots(base_dir, cmd_data.get("groups", []))
+        if not overflowed and rc == 0 and stdout.strip():
+            payload = json.loads(stdout)
+            if isinstance(payload, dict):
+                cmd_data = payload.get("command", {}).get("data", {})
+                if isinstance(cmd_data, dict) and isinstance(cmd_data.get("groups"), list) and len(cmd_data["groups"]) > 0:
+                    write_private_json(cache_path, cmd_data)
+                    update_quota_snapshots(base_dir, cmd_data.get("groups", []))
     except Exception:
         pass
     finally:
         try:
-            flag_file.unlink(missing_ok=True)
+            dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=False)
+            try:
+                st = os.lstat(flag_file.name, dir_fd=dir_fd)
+                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    os.unlink(flag_file.name, dir_fd=dir_fd)
+            finally:
+                os.close(dir_fd)
         except Exception:
             pass
 
 
 def fetch_agy_usage_quota(base_dir: Path, force: bool = False) -> dict[str, Any]:
     """Fetch real-time quota information via `agy -p /usage --output-format json` with caching."""
-    cache_path = base_dir / "cache" / "quota_usage_cache.json"
+    cache_dir = base_dir / "cache"
+    cache_path = cache_dir / "quota_usage_cache.json"
     try:
-        ensure_private_dir(cache_path.parent)
+        ensure_private_dir(cache_dir)
     except Exception:
-        pass
+        return {}
     agy_bin = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
 
     # 1. Read from cache if not forcing refresh
-    if not force and cache_path.exists():
+    if not force:
         try:
-            mtime = cache_path.stat().st_mtime
-            age = time.time() - mtime
-            with open(cache_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict) and "groups" in data and len(data["groups"]) > 0:
+            dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=True)
+            try:
+                st = os.lstat(cache_path.name, dir_fd=dir_fd)
+                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    age = time.time() - st.st_mtime
+                else:
+                    age = -1.0
+            finally:
+                os.close(dir_fd)
+            if age >= 0:
+                data = read_bounded_json(cache_path, max_bytes=_MAX_JSON_CACHE_BYTES, require_private_dir=True)
+                if isinstance(data, dict) and isinstance(data.get("groups"), list) and len(data["groups"]) > 0:
                     # If cache is older than 180s, trigger detached background refresh
                     if age > 180:
                         trigger_bg_quota_refresh(base_dir, agy_bin)
@@ -1121,33 +1757,31 @@ def fetch_agy_usage_quota(base_dir: Path, force: bool = False) -> dict[str, Any]
 
     # 2. Synchronous query (when user explicitly requests force refresh or no cache exists)
     try:
-        res = subprocess.run(
+        rc, stdout, overflowed = _run_bounded_command(
             [agy_bin, "-p", "/usage", "--output-format", "json"],
-            capture_output=True,
-            text=True,
-            timeout=12
+            timeout=12,
+            max_stdout_bytes=_MAX_QUOTA_OUTPUT_BYTES,
         )
-        if res.returncode == 0 and res.stdout.strip():
-            payload = json.loads(res.stdout)
-            cmd_data = payload.get("command", {}).get("data", {})
-            if isinstance(cmd_data, dict) and "groups" in cmd_data and len(cmd_data["groups"]) > 0:
-                try:
-                    write_private_json(cache_path, cmd_data)
-                except Exception:
-                    pass
-                return cmd_data
+        if not overflowed and rc == 0 and stdout.strip():
+            payload = json.loads(stdout)
+            if isinstance(payload, dict):
+                cmd_data = payload.get("command", {}).get("data", {})
+                if isinstance(cmd_data, dict) and isinstance(cmd_data.get("groups"), list) and len(cmd_data["groups"]) > 0:
+                    try:
+                        write_private_json(cache_path, cmd_data)
+                    except Exception:
+                        pass
+                    return cmd_data
     except Exception:
         pass
 
     # 3. Fallback to stale cache if present
-    if cache_path.exists():
-        try:
-            with open(cache_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict) and "groups" in data:
-                    return data
-        except Exception:
-            pass
+    try:
+        data = read_bounded_json(cache_path, max_bytes=_MAX_JSON_CACHE_BYTES, require_private_dir=True)
+        if isinstance(data, dict) and isinstance(data.get("groups"), list):
+            return data
+    except Exception:
+        pass
 
     return {}
 
@@ -1243,13 +1877,17 @@ def format_quota_groups(raw_data: dict[str, Any], base_dir: Path | None = None) 
         ]
 
     formatted = []
-    for g in groups:
+    for g in groups[:_MAX_QUOTA_GROUPS]:
+        if not isinstance(g, dict):
+            continue
         g_name = sanitize_plain_text(g.get("name", "Model Group"), 80)
         is_claude = "claude" in g_name.lower() or "gpt" in g_name.lower()
         g_color = "#D97757" if is_claude else "#38BDF8"
 
         buckets = []
-        for b in g.get("buckets", []):
+        for b in (g.get("buckets") or [])[:_MAX_QUOTA_BUCKETS_PER_GROUP]:
+            if not isinstance(b, dict):
+                continue
             b_id = sanitize_plain_text(b.get("id", ""), 50)
             b_name = sanitize_plain_text(b.get("name", "Limit"), 100)
             b_win = sanitize_plain_text(b.get("window", ""), 20)
@@ -1311,7 +1949,10 @@ def check_and_send_quota_notifications(
         return
 
     cache_dir = base_dir / "cache"
-    ensure_private_dir(cache_dir)
+    try:
+        ensure_private_dir(cache_dir)
+    except OSError:
+        return
     lock_path = cache_dir / "quota_notification.lock"
     state_path = cache_dir / "quota_notification_state.json"
 
@@ -1331,14 +1972,12 @@ def check_and_send_quota_notifications(
     try:
         now = time.time()
         state_data: dict[str, dict[str, Any]] = {}
-        if state_path.exists():
-            try:
-                with open(state_path, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                    if isinstance(d, dict):
-                        state_data = d
-            except Exception:
-                state_data = {}
+        try:
+            d = read_bounded_json(state_path, max_bytes=_MAX_JSON_CACHE_BYTES, require_private_dir=True)
+            if isinstance(d, dict):
+                state_data = d
+        except Exception:
+            state_data = {}
 
         modified = False
 
@@ -1400,7 +2039,7 @@ def check_and_send_quota_notifications(
                 ]
 
                 try:
-                    subprocess.run(cmd, capture_output=True, timeout=4)
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
                     group_state["alert_active"] = True
                     group_state["last_notified_pct"] = min_pct
                     group_state["last_notified_time"] = now
@@ -1433,22 +2072,28 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
 
     # Deduplicate concurrent scans across multi-monitor setups (TTL: 1.5s)
     cache_dir = base_dir / "cache"
+    cache_dir_valid = False
     try:
         ensure_private_dir(cache_dir)
         tighten_existing_cache_files(cache_dir)
+        cache_dir_valid = True
     except Exception:
         pass
     scan_cache_path = cache_dir / "scanner_cache.json"
-    if not force and scan_cache_path.exists():
+    if not force and cache_dir_valid:
         try:
-            mtime = scan_cache_path.stat().st_mtime
-            if time.time() - mtime < 1.5:
-                with open(scan_cache_path, "r", encoding="utf-8") as f:
-                    cached = json.load(f)
-                    if isinstance(cached, dict) and cached.get("ready") and "tokenGroups" in cached:
-                        if alert_threshold is not None:
-                            check_and_send_quota_notifications(base_dir, cached.get("quotaGroups", []), threshold_pct=alert_threshold)
-                        return cached
+            dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=True)
+            try:
+                st = os.lstat(scan_cache_path.name, dir_fd=dir_fd)
+                cache_fresh = stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and (time.time() - st.st_mtime < 1.5)
+            finally:
+                os.close(dir_fd)
+            if cache_fresh:
+                cached = read_bounded_json(scan_cache_path, max_bytes=_MAX_EMITTED_JSON_BYTES, require_private_dir=True)
+                if isinstance(cached, dict) and cached.get("ready") and "tokenGroups" in cached:
+                    if alert_threshold is not None:
+                        check_and_send_quota_notifications(base_dir, cached.get("quotaGroups", []), threshold_pct=alert_threshold)
+                    return cached
         except Exception:
             pass
 
@@ -1530,9 +2175,11 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
 
     # (b) Inspect conversations/*.db for step counts and file modification time
     conv_dir = base_dir / "conversations"
-    if conv_dir.exists():
+    if conv_dir.exists() and not conv_dir.is_symlink():
         try:
-            for db_file in conv_dir.glob("*.db"):
+            db_files = [f for f in conv_dir.glob("*.db") if not f.is_symlink()]
+            db_files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            for db_file in db_files[:_MAX_CONVERSATION_DBS]:
                 cid = sanitize_plain_text(db_file.stem, 100)
                 if not cid:
                     continue
@@ -1576,7 +2223,9 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
                     SELECT conversation_id, title, preview, step_count, last_modified_time,
                            workspace_uris, agent_name
                     FROM conversation_summaries
-                """)
+                    ORDER BY last_modified_time DESC
+                    LIMIT ?
+                """, (_MAX_SUMMARY_ROWS,))
                 for row in cursor:
                     c_id = sanitize_plain_text(row["conversation_id"], 100)
                     if not c_id:
@@ -1745,8 +2394,10 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
 
     # 7. Convert quota groups into legacy limits array for backward compatibility
     limits = []
-    for g in quota_groups:
-        for b in g.get("buckets", []):
+    for g in quota_groups[:_MAX_QUOTA_GROUPS]:
+        for b in g.get("buckets", [])[:_MAX_QUOTA_BUCKETS_PER_GROUP]:
+            if len(limits) >= _MAX_LIMITS:
+                break
             limits.append({
                 "group": b.get("id", ""),
                 "groupName": g.get("name", ""),
@@ -1777,11 +2428,17 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
     quota_cache_path = base_dir / "cache" / "quota_usage_cache.json"
     quota_updated_at = ""
     quota_updated_ms = 0
-    if quota_cache_path.exists():
+    if cache_dir_valid:
         try:
-            quota_mtime = quota_cache_path.stat().st_mtime
-            quota_updated_at = dt.datetime.fromtimestamp(quota_mtime, tz=dt.timezone.utc).isoformat()
-            quota_updated_ms = int(quota_mtime * 1000)
+            dir_fd = _open_private_dir_fd(cache_dir, create=False, enforce_mode=False)
+            try:
+                st = os.lstat(quota_cache_path.name, dir_fd=dir_fd)
+                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    quota_mtime = st.st_mtime
+                    quota_updated_at = dt.datetime.fromtimestamp(quota_mtime, tz=dt.timezone.utc).isoformat()
+                    quota_updated_ms = int(quota_mtime * 1000)
+            finally:
+                os.close(dir_fd)
         except Exception:
             pass
 
@@ -1819,14 +2476,14 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
         "totalPrompts": total_prompts_val,
         "totalSessions": total_db_sessions,
         "totalSteps": total_db_steps,
-        "activeSessions": active_sessions,
-        "recentSessions": all_sessions[:10],
+        "activeSessions": active_sessions[:_MAX_ACTIVE_SESSIONS],
+        "recentSessions": all_sessions[:_MAX_RECENT_SESSIONS],
         "toolUsage": tools_dict,
         "modelUsage": model_usage_dict,
-        "modelList": model_list,
-        "quotaGroups": quota_groups,
+        "modelList": model_list[:_MAX_MODELS],
+        "quotaGroups": quota_groups[:_MAX_QUOTA_GROUPS],
         "tokenGroups": token_groups,
-        "limits": limits,
+        "limits": limits[:_MAX_LIMITS],
         "recentWorkspaces": recent_workspaces,
         "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
         "quotaUpdatedAt": quota_updated_at,
@@ -1846,6 +2503,57 @@ def scan(base_dir: Path, force: bool = False, alert_threshold: int | None = None
 
 
 scan_antigravity = scan
+
+
+def serialize_bounded_result(result: dict[str, Any], *, max_bytes: int = _MAX_EMITTED_JSON_BYTES) -> str:
+    """Serialize scanner/collector payload ensuring emitted UTF-8 size never exceeds max_bytes."""
+    payload = dict(result)
+    pretty = json.dumps(payload, indent=2, ensure_ascii=False)
+    if len(pretty.encode("utf-8")) <= max_bytes:
+        return pretty
+
+    compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if len(compact.encode("utf-8")) <= max_bytes:
+        return compact
+
+    # Progressively trim optional collections while preserving schema contract
+    trim_plan: list[tuple[str, int]] = [
+        ("recentSessions", 5),
+        ("activeSessions", 5),
+        ("modelList", 20),
+        ("modelUsage", 20),
+        ("todayTokensByModel", 20),
+        ("recentSessions", 0),
+        ("activeSessions", 0),
+        ("modelList", 5),
+        ("modelUsage", 5),
+        ("limits", 10),
+        ("quotaGroups", 4),
+    ]
+    for key, limit in trim_plan:
+        val = payload.get(key)
+        if isinstance(val, list):
+            payload[key] = val[:limit]
+        elif isinstance(val, dict):
+            payload[key] = dict(list(val.items())[:limit])
+        compact = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        if len(compact.encode("utf-8")) <= max_bytes:
+            return compact
+
+    # Final fallback: minimal valid record guaranteed within cap
+    minimal = {
+        "schemaVersion": payload.get("schemaVersion", 1),
+        "id": payload.get("id", "antigravity"),
+        "name": payload.get("name", "Antigravity"),
+        "ready": bool(payload.get("ready", False)),
+        "active": bool(payload.get("active", False)),
+        "activeStatus": sanitize_plain_text(payload.get("activeStatus", "Idle"), 40),
+        "hasActiveSession": bool(payload.get("hasActiveSession", False)),
+        "hasLocalStats": bool(payload.get("hasLocalStats", False)),
+        "usageStatusText": "Output truncated to size limit",
+        "authHelpText": "",
+    }
+    return json.dumps(minimal, separators=(",", ":"), ensure_ascii=False)
 
 
 def main() -> None:
@@ -1870,7 +2578,7 @@ def main() -> None:
         return
 
     result = scan(base_dir, force=args.force, alert_threshold=args.notify_low_quota)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print(serialize_bounded_result(result))
 
 
 if __name__ == "__main__":

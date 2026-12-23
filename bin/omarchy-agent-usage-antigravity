@@ -24,10 +24,10 @@ if str(scripts_dir) not in sys.path:
     sys.path.insert(0, str(scripts_dir))
 
 try:
-    from antigravity_usage_scanner import scan, default_base_dir
+    from antigravity_usage_scanner import scan, default_base_dir, serialize_bounded_result
 except ImportError:
     sys.path.insert(0, str(current_dir))
-    from antigravity_usage_scanner import scan, default_base_dir
+    from antigravity_usage_scanner import scan, default_base_dir, serialize_bounded_result
 
 
 def collect(base_dir: Path, force: bool = False) -> dict:
@@ -86,7 +86,7 @@ def main() -> None:
     args = parser.parse_args()
 
     record = collect(default_base_dir(), force=args.force)
-    print(json.dumps(record, indent=2, ensure_ascii=False))
+    print(serialize_bounded_result(record))
 
 
 if __name__ == "__main__":
